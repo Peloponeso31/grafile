@@ -776,7 +776,7 @@ impl<'a> Parser<'a> {
                 self.parse_name()?
             };
             if self.eat(Token::Dot) {
-                let key = self.parse_name()?;
+                let key = self.parse_symbol_name()?;
                 let value = if remove {
                     Expr::Literal(Value::Null)
                 } else {
@@ -1186,8 +1186,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A label or relationship type name: identifiers and keywords are
-    /// both accepted (`:CONTAINS` is a valid type).
+    /// A label, relationship type or property key name (openCypher's
+    /// `SchemaName`): identifiers and keywords are both accepted, so
+    /// `:CONTAINS` and `line.order` are valid.
     fn parse_symbol_name(&mut self) -> Result<String> {
         if matches!(self.peek(), Some(Token::Ident) | Some(Token::EscapedIdent)) {
             return self.parse_name();
@@ -1198,7 +1199,7 @@ impl<'a> Parser<'a> {
                 let spanned = self.tokens[self.pos - 1];
                 Ok(self.source[spanned.start..spanned.end].to_owned())
             }
-            _ => self.fail("expected a label or type name"),
+            _ => self.fail("expected a label, type or property name"),
         }
     }
 
@@ -1467,7 +1468,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(Token::Dot) => {
                     self.advance();
-                    let key = self.parse_name()?;
+                    let key = self.parse_symbol_name()?;
                     expr = Expr::Property {
                         base: Box::new(expr),
                         key,
@@ -1530,7 +1531,7 @@ impl<'a> Parser<'a> {
                 if self.eat(Token::Star) {
                     all_properties = true;
                 } else {
-                    let key = self.parse_name()?;
+                    let key = self.parse_symbol_name()?;
                     let value = Expr::Property {
                         base: Box::new(base.clone()),
                         key: key.clone(),
@@ -2195,6 +2196,23 @@ mod tests {
             Clause::Return { items, .. } => items[0].expr.clone(),
             other => panic!("unexpected clause {other:?}"),
         }
+    }
+
+    #[test]
+    fn reserved_words_are_property_keys_after_a_dot() {
+        assert!(matches!(
+            expr_of("RETURN line.order"),
+            Expr::Property { key, .. } if key == "order"
+        ));
+        assert!(matches!(
+            expr_of("RETURN line.LIMIT"),
+            Expr::Property { key, .. } if key == "LIMIT"
+        ));
+        let query = parse("MATCH (n) SET n.order = 1 RETURN n {.order}").expect("parse");
+        let Clause::Set(items) = &query.parts[0].clauses[1] else {
+            panic!("expected SET");
+        };
+        assert!(matches!(&items[0], SetItem::Property { key, .. } if key == "order"));
     }
 
     #[test]
