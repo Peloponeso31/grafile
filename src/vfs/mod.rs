@@ -68,7 +68,11 @@ pub trait File: Send + Sync {
     /// Flush file data and metadata to durable storage.
     fn sync_all(&self) -> Result<()>;
 
-    /// Acquire a lock, blocking until available.
+    /// Acquire a lock without waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Busy` if another handle holds a conflicting lock.
     fn lock(&self, level: LockLevel) -> Result<()>;
 
     /// Release a previously acquired lock.

@@ -7,7 +7,8 @@
 //! grafile check FILE [--rebuild]   verify integrity; exit status 1 on findings
 //! ```
 //!
-//! Options: `--readonly`, `--param NAME=EXPR`, `--init FILE`, `--no-init`.
+//! Options: `--readonly`, `--timeout MS`, `--param NAME=EXPR`, `--init FILE`,
+//! `--no-init`.
 //! The startup file (`~/.grafilerc`) and scripts may mix dot commands and
 //! statements; see [`DOT_COMMANDS`] for the dot commands.
 
@@ -18,7 +19,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use grafile::api::{Connection, Params, Rows};
@@ -66,12 +67,7 @@ fn run() -> Result<ExitCode> {
     }
     let cli = Cli::parse(&args)?;
     let path = cli.path.as_deref().unwrap_or("grafile.db");
-    let mut conn = if cli.readonly {
-        Connection::open_with_vfs(Arc::new(StdVfs), Path::new(path), OpenMode::ReadOnly)
-            .with_context(|| format!("cannot open `{path}` read-only"))?
-    } else {
-        open_or_create(path)?
-    };
+    let mut conn = open_database(path, cli.readonly, cli.timeout)?;
     let mut settings = Settings::new();
     if let Some(init) = cli.init.resolve()? {
         run_startup_file(&mut conn, &init, &mut settings);
@@ -105,6 +101,8 @@ struct Cli {
     command: Option<String>,
     script: Option<String>,
     readonly: bool,
+    /// `--timeout MS`: how long to wait for locks held by other processes.
+    timeout: Duration,
     init: InitFile,
     /// `--param NAME=EXPR` bindings, in order.
     params: Vec<(String, String)>,
@@ -140,7 +138,8 @@ impl InitFile {
 
 impl Cli {
     /// Parse the shell arguments: `[database] [script]`, `-c QUERY`,
-    /// `--readonly`, `--init FILE`, `--no-init` and `--param NAME=EXPR`.
+    /// `--readonly`, `--timeout MS`, `--init FILE`, `--no-init` and
+    /// `--param NAME=EXPR`.
     fn parse(args: &[String]) -> Result<Self> {
         let mut cli = Self::default();
         let mut args = args.iter();
@@ -153,6 +152,7 @@ impl Cli {
             match arg.as_str() {
                 "-c" => cli.command = Some(value("-c")?),
                 "--readonly" => cli.readonly = true,
+                "--timeout" => cli.timeout = parse_millis(&value("--timeout")?)?,
                 "--init" => cli.init = InitFile::Path(value("--init")?),
                 "--no-init" => cli.init = InitFile::Skip,
                 "-p" | "--param" => {
@@ -244,14 +244,33 @@ fn script_progress(total: usize) -> ProgressBar {
     progress
 }
 
-fn open_or_create(path: &str) -> Result<Connection> {
-    let exists = Path::new(path).exists();
-    let conn = if exists {
-        Connection::open(path).with_context(|| format!("cannot open `{path}`"))?
+/// Parse a millisecond count such as `--timeout 5000`.
+fn parse_millis(text: &str) -> Result<Duration> {
+    let ms = text
+        .parse::<u64>()
+        .with_context(|| format!("expected milliseconds, got `{text}`"))?;
+    Ok(Duration::from_millis(ms))
+}
+
+/// Open the shell's database, creating it when writable and missing.
+/// `timeout` bounds every wait for locks held by other connections.
+fn open_database(path: &str, readonly: bool, timeout: Duration) -> Result<Connection> {
+    if !readonly && !Path::new(path).exists() {
+        let mut conn =
+            Connection::create(path).with_context(|| format!("cannot create `{path}`"))?;
+        conn.set_busy_timeout(timeout);
+        return Ok(conn);
+    }
+    let mode = if readonly {
+        OpenMode::ReadOnly
     } else {
-        Connection::create(path).with_context(|| format!("cannot create `{path}`"))?
+        OpenMode::ReadWrite
     };
-    Ok(conn)
+    Connection::open_with_busy_timeout(Arc::new(StdVfs), Path::new(path), mode, timeout)
+        .with_context(|| {
+            let suffix = if readonly { " read-only" } else { "" };
+            format!("cannot open `{path}`{suffix}")
+        })
 }
 
 // ---- settings and highlighting ----
@@ -733,6 +752,16 @@ fn run_dot_command(
             run_query(conn, "SHOW INDEXES", settings)?;
             run_query(conn, "SHOW CONSTRAINTS", settings)?;
         }
+        ".timeout" => match argument {
+            "" => println!("timeout: {} ms", conn.busy_timeout().as_millis()),
+            text => match parse_millis(text) {
+                Ok(timeout) => {
+                    conn.set_busy_timeout(timeout);
+                    settings.note(&format!("timeout {} ms", timeout.as_millis()));
+                }
+                Err(_) => println!("usage: .timeout MS"),
+            },
+        },
         ".clear" | ".cls" => clear_screen(),
         ".param" => run_param_command(conn, argument, settings)?,
         ".read" => {
@@ -1668,6 +1697,11 @@ const DOT_COMMANDS: &[(&str, &str, &str)] = &[
         "run statements and dot commands from a file",
     ),
     (".timer", ".timer on|off", "show query timing"),
+    (
+        ".timeout",
+        ".timeout MS",
+        "wait up to MS for locks held elsewhere (default 0)",
+    ),
     (".clear", ".clear (.cls)", "clear the terminal screen"),
     (".cls", ".cls", "clear the terminal screen"),
     (".quit", ".quit (.exit)", "exit"),
@@ -1692,6 +1726,7 @@ usage:
 
 options:
   --readonly            open an existing database read-only
+  --timeout MS          wait up to MS for locks held by other processes
   --param NAME=EXPR     bind $NAME to a Cypher expression (repeatable; also -p)
   --init FILE           run FILE instead of ~/.grafilerc before the session
   --no-init             skip the startup file
@@ -2021,6 +2056,17 @@ mod tests {
     }
 
     #[test]
+    fn timeout_command_sets_the_busy_timeout() {
+        let mut conn = connection("timeout.db");
+        let mut settings = settings(OutputMode::Table);
+        run_dot_command(&mut conn, ".timeout 2500", &mut settings).expect("timeout");
+        assert_eq!(conn.busy_timeout(), Duration::from_millis(2500));
+        run_dot_command(&mut conn, ".timeout soon", &mut settings).expect("usage");
+        assert_eq!(conn.busy_timeout(), Duration::from_millis(2500));
+        run_dot_command(&mut conn, ".timeout", &mut settings).expect("show");
+    }
+
+    #[test]
     fn clear_and_cls_are_dispatched_without_output_when_not_a_tty() {
         let mut conn = connection("clear.db");
         let mut settings = settings(OutputMode::Table);
@@ -2226,6 +2272,8 @@ mod tests {
     fn cli_parses_flags_and_positionals() {
         let args = strings(&[
             "--readonly",
+            "--timeout",
+            "750",
             "db.grafile",
             "--param",
             "x = 1 + 2",
@@ -2243,6 +2291,7 @@ mod tests {
                 command: Some("RETURN $x".to_owned()),
                 script: None,
                 readonly: true,
+                timeout: Duration::from_millis(750),
                 init: InitFile::Skip,
                 params: vec![
                     ("x".to_owned(), "1 + 2".to_owned()),
@@ -2253,5 +2302,6 @@ mod tests {
         assert!(Cli::parse(&strings(&["--bogus"])).is_err());
         assert!(Cli::parse(&strings(&["--param", "novalue"])).is_err());
         assert!(Cli::parse(&strings(&["--init"])).is_err());
+        assert!(Cli::parse(&strings(&["--timeout", "-5"])).is_err());
     }
 }

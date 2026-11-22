@@ -89,6 +89,21 @@ int grafile_open(const char *path, GrafileDb **out_db, char **out_err);
 /* Open a database with explicit flags (see GRAFILE_OPEN_*). */
 int grafile_open_v2(const char *path, int flags, GrafileDb **out_db, char **out_err);
 
+/*
+** Like grafile_open_v2(), but wait up to busy_timeout_ms whenever another
+** connection holds the lock, both while opening and on every later call
+** (see grafile_busy_timeout()).
+*/
+int grafile_open_v3(const char *path, int flags, int busy_timeout_ms,
+                    GrafileDb **out_db, char **out_err);
+
+/*
+** Wait up to ms milliseconds, retrying with backoff, when another connection
+** holds the lock, then fail with GRAFILE_BUSY. Zero or negative (the
+** default) fails at once.
+*/
+int grafile_busy_timeout(GrafileDb *db, int ms);
+
 /* Close a handle. Statements obtained from it remain usable. */
 void grafile_close(GrafileDb *db);
 

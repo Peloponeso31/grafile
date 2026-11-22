@@ -5,6 +5,7 @@
 //! that every modified page is journaled before it is touched and that
 //! checksums are verified on every read.
 
+mod busy;
 pub mod header;
 pub mod journal;
 mod writer_lock;
@@ -12,6 +13,7 @@ mod writer_lock;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use hashbrown::HashMap;
 use hashlink::LinkedHashSet;
@@ -110,6 +112,8 @@ pub struct Pager {
     /// Bumped whenever a write transaction begins or ends; caches layered on
     /// top of the pager use it to invalidate themselves after rollback.
     txn_generation: u64,
+    /// How long a lock request retries while another connection holds it.
+    busy_timeout: Duration,
 }
 
 impl Pager {
@@ -145,19 +149,46 @@ impl Pager {
             lock: LockState::None,
             writer_claim: None,
             txn_generation: 0,
+            busy_timeout: Duration::ZERO,
         };
         pager.insert_clean(1, page_one.into_boxed_slice());
         Ok(pager)
     }
 
     /// Open an existing database file, recovering a hot journal if present.
+    ///
+    /// Fails with `Busy` at once if another connection holds the exclusive
+    /// lock; see [`Pager::open_with_busy_timeout`] to wait instead.
     pub fn open(vfs: Arc<dyn Vfs>, path: &Path, mode: OpenMode) -> Result<Self> {
+        Self::open_with_busy_timeout(vfs, path, mode, Duration::ZERO)
+    }
+
+    /// Open an existing database file, waiting up to `busy_timeout` for
+    /// locks held by other connections, here and on every later lock request.
+    ///
+    /// # Arguments
+    ///
+    /// * `vfs` - Filesystem the database lives on
+    /// * `path` - Database file path
+    /// * `mode` - Read-only or read-write access
+    /// * `busy_timeout` - Longest wait per lock request; zero fails at once
+    ///
+    /// # Errors
+    ///
+    /// Returns `Busy` if a lock stays taken past the timeout, and the usual
+    /// I/O, format and corruption errors otherwise.
+    pub fn open_with_busy_timeout(
+        vfs: Arc<dyn Vfs>,
+        path: &Path,
+        mode: OpenMode,
+        busy_timeout: Duration,
+    ) -> Result<Self> {
         let file = vfs.open(path, mode)?;
         let jpath = journal_path(path);
         // Hold the shared lock while reading page 1 so a concurrent writer
         // cannot tear it or delete the journal between our checks.
-        file.lock(LockLevel::Shared)?;
-        let read = Self::read_page_one(vfs.as_ref(), &*file, path, &jpath, mode);
+        busy::retry_busy(busy_timeout, || file.lock(LockLevel::Shared))?;
+        let read = Self::read_page_one(vfs.as_ref(), &*file, &jpath, mode, busy_timeout);
         let unlock = file.unlock(LockLevel::Shared);
         let (page_one, header) = read?;
         unlock?;
@@ -177,6 +208,7 @@ impl Pager {
             lock: LockState::None,
             writer_claim: None,
             txn_generation: 0,
+            busy_timeout,
         };
         pager.insert_clean(1, page_one.into_boxed_slice());
         Ok(pager)
@@ -187,10 +219,11 @@ impl Pager {
     fn read_page_one(
         vfs: &dyn Vfs,
         file: &dyn File,
-        path: &Path,
         jpath: &Path,
         mode: OpenMode,
+        busy_timeout: Duration,
     ) -> Result<(Vec<u8>, DatabaseHeader)> {
+        let path = file.path();
         let size = file.size()?;
         if size < DB_HEADER_END as u64 {
             return Err(Error::new(
@@ -208,7 +241,7 @@ impl Pager {
             )));
         }
         if vfs.exists(jpath)? {
-            Self::recover_journal(vfs, file, jpath, mode)?;
+            Self::recover_journal(vfs, file, jpath, mode, busy_timeout)?;
         }
         let mut page_one = vec![0u8; page_size];
         file.read_at(&mut page_one, 0)?;
@@ -222,7 +255,13 @@ impl Pager {
 
     /// Replay a hot journal. Expects the shared lock held and leaves it held;
     /// a writable replay upgrades to the exclusive lock in between.
-    fn recover_journal(vfs: &dyn Vfs, file: &dyn File, jpath: &Path, mode: OpenMode) -> Result<()> {
+    fn recover_journal(
+        vfs: &dyn Vfs,
+        file: &dyn File,
+        jpath: &Path,
+        mode: OpenMode,
+        busy_timeout: Duration,
+    ) -> Result<()> {
         if !mode.is_writable() {
             if Self::journal_is_hot(vfs, jpath)? {
                 return Err(Error::new(
@@ -233,7 +272,7 @@ impl Pager {
             return Ok(());
         }
         file.unlock(LockLevel::Shared)?;
-        file.lock(LockLevel::Exclusive)?;
+        busy::retry_busy(busy_timeout, || file.lock(LockLevel::Exclusive))?;
         let result = (|| {
             // Another process may have recovered and removed it first.
             if !vfs.exists(jpath)? {
@@ -245,7 +284,7 @@ impl Pager {
             vfs.remove(jpath)
         })();
         let unlock = file.unlock(LockLevel::Exclusive);
-        let relock = file.lock(LockLevel::Shared);
+        let relock = busy::retry_busy(busy_timeout, || file.lock(LockLevel::Shared));
         result?;
         unlock?;
         relock
@@ -288,6 +327,26 @@ impl Pager {
         self.txn_generation
     }
 
+    /// How long a lock request waits for other connections before failing
+    /// with `Busy`.
+    pub fn busy_timeout(&self) -> Duration {
+        self.busy_timeout
+    }
+
+    /// Set how long lock requests wait for other connections.
+    ///
+    /// # Arguments
+    ///
+    /// * `timeout` - Longest wait per lock request; zero fails at once
+    pub fn set_busy_timeout(&mut self, timeout: Duration) {
+        self.busy_timeout = timeout;
+    }
+
+    /// Acquire a file lock, retrying while another connection holds it.
+    fn lock_file(&self, level: LockLevel) -> Result<()> {
+        busy::retry_busy(self.busy_timeout, || self.file.lock(level))
+    }
+
     /// Configure the page cache capacity in pages.
     pub fn set_cache_capacity(&mut self, pages: usize) {
         self.cache_capacity = pages.max(8);
@@ -303,7 +362,7 @@ impl Pager {
     pub fn begin_read(&mut self) -> Result<()> {
         match self.lock {
             LockState::None => {
-                self.file.lock(LockLevel::Shared)?;
+                self.lock_file(LockLevel::Shared)?;
                 self.lock = LockState::Shared;
                 self.ensure_no_hot_journal()?;
                 self.refresh_if_changed()?;
@@ -331,7 +390,7 @@ impl Pager {
         // Replay requires the exclusive lock.
         self.file.unlock(LockLevel::Shared)?;
         self.lock = LockState::None;
-        self.file.lock(LockLevel::Exclusive)?;
+        self.lock_file(LockLevel::Exclusive)?;
         let result: Result<bool> = (|| {
             if !self.vfs.exists(&self.journal_path)? {
                 // Another process recovered and removed it first.
@@ -344,7 +403,7 @@ impl Pager {
             Ok(true)
         })();
         let unlock = self.file.unlock(LockLevel::Exclusive);
-        self.file.lock(LockLevel::Shared)?;
+        self.lock_file(LockLevel::Shared)?;
         self.lock = LockState::Shared;
         let recovered = result?;
         unlock?;
@@ -412,6 +471,8 @@ impl Pager {
 
     /// Begin a write transaction, acquiring the exclusive lock.
     ///
+    /// Waits up to [`Pager::busy_timeout`] for other writers and readers.
+    ///
     /// Also claims the process-global writer slot for this path: advisory
     /// file locks cannot stop two handles in the same process from both
     /// writing.
@@ -425,7 +486,9 @@ impl Pager {
                 "database was opened read-only",
             ));
         }
-        let claim = writer_lock::claim(self.vfs.namespace_id(), &self.path)?;
+        let claim = busy::retry_busy(self.busy_timeout, || {
+            writer_lock::claim(self.vfs.namespace_id(), &self.path)
+        })?;
         self.writer_claim = Some(claim);
         self.txn_generation = self.txn_generation.wrapping_add(1);
         match self.start_write_txn() {
@@ -440,13 +503,13 @@ impl Pager {
     fn start_write_txn(&mut self) -> Result<()> {
         match self.lock {
             LockState::None => {
-                self.file.lock(LockLevel::Exclusive)?;
+                self.lock_file(LockLevel::Exclusive)?;
                 self.lock = LockState::Exclusive;
             }
             LockState::Shared => {
                 self.file.unlock(LockLevel::Shared)?;
                 self.lock = LockState::None;
-                self.file.lock(LockLevel::Exclusive)?;
+                self.lock_file(LockLevel::Exclusive)?;
                 self.lock = LockState::Exclusive;
             }
             LockState::Exclusive => {}
@@ -1444,6 +1507,114 @@ mod tests {
         drop(a);
         b.begin_write().expect("b after drop");
         b.rollback().expect("rollback");
+    }
+
+    /// A database at `path` on a fresh shared VFS, so every handle opened
+    /// through it sees the others' locks.
+    fn shared_db(path: &Path) -> Arc<dyn Vfs> {
+        let vfs: Arc<dyn Vfs> = Arc::new(MemVfs::new());
+        drop(create_pager(vfs.clone(), path));
+        vfs
+    }
+
+    fn open_with_timeout(vfs: &Arc<dyn Vfs>, path: &Path, timeout: Duration) -> Pager {
+        Pager::open_with_busy_timeout(vfs.clone(), path, OpenMode::ReadWrite, timeout)
+            .expect("open")
+    }
+
+    /// Run `release` on `holder` after `delay` in another thread while the
+    /// current thread runs `wait`, returning `wait`'s result and duration.
+    fn release_later<T>(
+        mut holder: Pager,
+        delay: Duration,
+        release: impl FnOnce(&mut Pager) -> Result<()> + Send,
+        wait: impl FnOnce() -> Result<T>,
+    ) -> (Result<T>, Duration) {
+        // `thread::scope` lets the spawned thread borrow from this stack
+        // frame and joins it before returning.
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(delay);
+                release(&mut holder).expect("release");
+            });
+            let start = std::time::Instant::now();
+            let outcome = wait();
+            (outcome, start.elapsed())
+        })
+    }
+
+    #[test]
+    fn writer_waits_for_another_writer_within_the_timeout() {
+        let path = Path::new("wait-writer.db");
+        let vfs = shared_db(path);
+        let mut first = open_with_timeout(&vfs, path, Duration::ZERO);
+        let mut second = open_with_timeout(&vfs, path, Duration::from_secs(10));
+        first.begin_write().expect("first writes");
+
+        let delay = Duration::from_millis(50);
+        let (outcome, waited) = release_later(first, delay, Pager::commit, || second.begin_write());
+
+        outcome.expect("second writes after the commit");
+        assert!(waited >= delay / 2, "returned after {waited:?}");
+        second.rollback().expect("rollback");
+    }
+
+    #[test]
+    fn writer_gives_up_once_the_timeout_passes() {
+        let path = Path::new("give-up.db");
+        let vfs = shared_db(path);
+        let mut first = open_with_timeout(&vfs, path, Duration::ZERO);
+        let timeout = Duration::from_millis(40);
+        let mut second = open_with_timeout(&vfs, path, timeout);
+        first.begin_write().expect("first writes");
+
+        let start = std::time::Instant::now();
+        let err = second.begin_write().expect_err("still held");
+
+        assert_eq!(err.code(), ErrorCode::Busy);
+        assert!(start.elapsed() >= timeout);
+        first.rollback().expect("rollback");
+        second.begin_write().expect("free again");
+        second.rollback().expect("rollback");
+    }
+
+    #[test]
+    fn writer_waits_for_a_long_reader() {
+        let path = Path::new("wait-reader.db");
+        let vfs = shared_db(path);
+        let mut reader = open_with_timeout(&vfs, path, Duration::ZERO);
+        let mut writer = open_with_timeout(&vfs, path, Duration::from_secs(10));
+        reader.begin_read().expect("read");
+
+        let (outcome, _) =
+            release_later(reader, Duration::from_millis(50), Pager::end_read, || {
+                writer.begin_write()
+            });
+
+        outcome.expect("writer proceeds after the read ends");
+        writer.rollback().expect("rollback");
+    }
+
+    #[test]
+    fn open_waits_for_a_writer() {
+        let path = Path::new("wait-open.db");
+        let vfs = shared_db(path);
+        let mut writer = open_with_timeout(&vfs, path, Duration::ZERO);
+        writer.begin_write().expect("write");
+        let err = Pager::open(vfs.clone(), path, OpenMode::ReadWrite).err();
+        assert_eq!(err.map(|err| err.code()), Some(ErrorCode::Busy));
+
+        let (outcome, _) = release_later(writer, Duration::from_millis(50), Pager::commit, || {
+            Pager::open_with_busy_timeout(
+                vfs.clone(),
+                path,
+                OpenMode::ReadWrite,
+                Duration::from_secs(10),
+            )
+        });
+
+        let opened = outcome.expect("open after the commit");
+        assert_eq!(opened.busy_timeout(), Duration::from_secs(10));
     }
 
     proptest! {

@@ -26,6 +26,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use grafile::api::{Connection, Params};
 use grafile::json::{JsonOptions, header_json, rows_json_array, value_json};
@@ -371,7 +372,30 @@ pub unsafe extern "C" fn grafile_open(
     }
 }
 
-/// Open a database.
+/// Open a database with `GRAFILE_OPEN_*` flags, failing with
+/// `GRAFILE_BUSY` at once if another connection holds the lock.
+///
+/// # Safety
+///
+/// Pointer arguments must be valid; see [`grafile_open_v3`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grafile_open_v2(
+    path: *const c_char,
+    flags: c_int,
+    out_db: *mut *mut GrafileDb,
+    out_err: *mut *mut c_char,
+) -> c_int {
+    unsafe { grafile_open_v3(path, flags, 0, out_db, out_err) }
+}
+
+/// Convert a C millisecond count to a timeout; negative values mean zero,
+/// as in SQLite.
+fn busy_timeout_from_ms(ms: c_int) -> Duration {
+    Duration::from_millis(u64::try_from(ms).unwrap_or(0))
+}
+
+/// Open a database, waiting up to `busy_timeout_ms` whenever another
+/// connection holds the lock, during the open and on every later call.
 ///
 /// `out_err`, when non-null, receives an allocated message on failure (free
 /// with [`grafile_free`]) and NULL on success.
@@ -381,9 +405,10 @@ pub unsafe extern "C" fn grafile_open(
 /// `path` must be a valid UTF-8 C string; `out_db` and `out_err` must be
 /// null or writable pointer slots.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn grafile_open_v2(
+pub unsafe extern "C" fn grafile_open_v3(
     path: *const c_char,
     flags: c_int,
+    busy_timeout_ms: c_int,
     out_db: *mut *mut GrafileDb,
     out_err: *mut *mut c_char,
 ) -> c_int {
@@ -405,10 +430,19 @@ pub unsafe extern "C" fn grafile_open_v2(
         } else {
             OpenMode::ReadWrite
         };
+        let timeout = busy_timeout_from_ms(busy_timeout_ms);
         let result = if flags & GRAFILE_OPEN_CREATE != 0 && !exists {
-            Connection::create(&path)
+            Connection::create(&path).map(|mut conn| {
+                conn.set_busy_timeout(timeout);
+                conn
+            })
         } else {
-            Connection::open_with_vfs(Arc::new(StdVfs), Path::new(&path), open_mode)
+            Connection::open_with_busy_timeout(
+                Arc::new(StdVfs),
+                Path::new(&path),
+                open_mode,
+                timeout,
+            )
         };
         match result {
             Ok(conn) => {
@@ -666,6 +700,23 @@ pub unsafe extern "C" fn grafile_check_json(
             Err(err) => report(inner, &err),
         }
     })
+}
+
+/// Set how long calls on this handle wait for locks held by other
+/// connections before failing with `GRAFILE_BUSY`. Zero or negative fails at
+/// once, which is the default.
+///
+/// # Safety
+///
+/// `db` must be null or a valid handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grafile_busy_timeout(db: *mut GrafileDb, ms: c_int) -> c_int {
+    unsafe {
+        with_connection(db, |conn| {
+            conn.set_busy_timeout(busy_timeout_from_ms(ms));
+            Ok(())
+        })
+    }
 }
 
 /// Begin a write transaction.
@@ -1271,6 +1322,62 @@ mod tests {
             unsafe { grafile_exec(second, cypher.as_ptr(), std::ptr::null()) },
             GRAFILE_OK
         );
+        unsafe { grafile_close(first) };
+        unsafe { grafile_close(second) };
+    }
+
+    #[test]
+    fn busy_timeout_waits_for_the_other_writer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wait.db");
+        let c_path = CString::new(path.to_str().expect("path")).expect("cstring");
+        let mut first: *mut GrafileDb = std::ptr::null_mut();
+        let mut second: *mut GrafileDb = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { grafile_open(c_path.as_ptr(), &mut first, std::ptr::null_mut()) },
+            GRAFILE_OK
+        );
+        assert_eq!(unsafe { grafile_begin(first) }, GRAFILE_OK);
+        // Opening needs a shared lock, so the writer blocks it too.
+        assert_eq!(
+            unsafe {
+                grafile_open_v3(
+                    c_path.as_ptr(),
+                    GRAFILE_OPEN_READWRITE,
+                    20,
+                    &mut second,
+                    std::ptr::null_mut(),
+                )
+            },
+            GRAFILE_BUSY
+        );
+        // Raw pointers are not `Send`; carry the address across the thread.
+        let first_addr = first as usize;
+        let committer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            unsafe { grafile_commit(first_addr as *mut GrafileDb) }
+        });
+        assert_eq!(
+            unsafe {
+                grafile_open_v3(
+                    c_path.as_ptr(),
+                    GRAFILE_OPEN_READWRITE,
+                    10_000,
+                    &mut second,
+                    std::ptr::null_mut(),
+                )
+            },
+            GRAFILE_OK
+        );
+        assert_eq!(committer.join().expect("join"), GRAFILE_OK);
+        assert_eq!(unsafe { grafile_busy_timeout(second, -1) }, GRAFILE_OK);
+        assert_eq!(unsafe { grafile_begin(first) }, GRAFILE_OK);
+        let cypher = CString::new("CREATE (:X)").expect("cstring");
+        assert_eq!(
+            unsafe { grafile_exec(second, cypher.as_ptr(), std::ptr::null()) },
+            GRAFILE_BUSY
+        );
+        assert_eq!(unsafe { grafile_rollback(first) }, GRAFILE_OK);
         unsafe { grafile_close(first) };
         unsafe { grafile_close(second) };
     }

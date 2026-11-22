@@ -3,7 +3,7 @@
 use std::fs::{File as StdFile, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use fs4::FileExt as Fs4FileExt;
+use fs4::{FileExt as Fs4FileExt, TryLockError};
 
 use super::{File, LockLevel, OpenMode, Vfs};
 use crate::error::{Error, ErrorCode, Result};
@@ -160,14 +160,13 @@ impl File for StdFileHandle {
 
     fn lock(&self, level: LockLevel) -> Result<()> {
         let result = match level {
-            LockLevel::Shared => Fs4FileExt::lock_shared(&self.file),
-            LockLevel::Exclusive => Fs4FileExt::lock(&self.file),
+            LockLevel::Shared => Fs4FileExt::try_lock_shared(&self.file),
+            LockLevel::Exclusive => Fs4FileExt::try_lock(&self.file),
         };
         result.map_err(|err| {
-            let code = if err.kind() == std::io::ErrorKind::WouldBlock {
-                ErrorCode::Busy
-            } else {
-                ErrorCode::Io
+            let code = match err {
+                TryLockError::WouldBlock => ErrorCode::Busy,
+                TryLockError::Error(_) => ErrorCode::Io,
             };
             Error::new(code, format!("lock {} failed: {err}", self.path.display()))
         })

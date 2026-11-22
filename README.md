@@ -126,6 +126,7 @@ under two seconds.
 | `.headers on\|off`, `.separators on\|off` | table layout |
 | `.pretty on\|off` | render nodes and relationships as highlighted JSON |
 | `.colors on\|off`, `.timer on\|off` | highlighting and per-query timing |
+| `.timeout MS` | wait up to MS for locks held by other connections (no argument shows it) |
 | `.read FILE` | run a script |
 | `.clear`, `.help`, `.quit` | housekeeping |
 
@@ -143,6 +144,7 @@ moves it; an empty value disables it). Like sqlite's `~/.sqliterc`,
 | Option | Effect |
 | --- | --- |
 | `--readonly` | open an existing file read-only; writes fail |
+| `--timeout MS` | wait up to MS for locks held by other processes, including at open |
 | `--param NAME=EXPR` (`-p`) | bind a parameter before running (repeatable) |
 | `--init FILE`, `--no-init` | run another startup file, or none |
 
@@ -277,6 +279,12 @@ fn main() -> Result<(), grafile::Error> {
     Ok(())
 }
 ```
+
+A connection that finds the database locked by another connection fails at
+once with `Busy`. `Connection::set_busy_timeout` (or
+`Connection::open_with_busy_timeout`, which also covers the open) makes it
+retry with backoff for up to the given time first, like SQLite's busy
+timeout.
 
 Every error carries an `ErrorCode` (`Syntax`, `Constraint`, `Busy`,
 `Corrupt`, ...) and a message; `query_with_phase` also tells compile-time

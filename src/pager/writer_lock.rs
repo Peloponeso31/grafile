@@ -1,9 +1,9 @@
 //! Process-global writer exclusion.
 //!
-//! The VFS locks are advisory `fcntl` locks on Unix, which are per-process:
-//! two handles in the same process can both believe they hold the write lock.
-//! This registry enforces one writer per database path per process; the VFS
-//! lock still coordinates across processes.
+//! The VFS locks are advisory (`flock` on Unix), and how they treat two
+//! handles in one process varies by platform and VFS. This registry enforces
+//! one writer per database path per process; the VFS lock still coordinates
+//! across processes.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

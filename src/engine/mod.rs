@@ -13,6 +13,7 @@ mod model_tests;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hashbrown::{HashMap, HashSet};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -181,9 +182,26 @@ impl Database {
         })
     }
 
-    /// Open an existing database file.
+    /// Open an existing database file, failing with `Busy` at once if
+    /// another connection holds the lock.
     pub fn open(vfs: Arc<dyn Vfs>, path: &Path, mode: OpenMode) -> Result<Self> {
-        let mut pager = Pager::open(vfs, path, mode)?;
+        Self::open_with_busy_timeout(vfs, path, mode, Duration::ZERO)
+    }
+
+    /// Open an existing database file, waiting up to `busy_timeout` for
+    /// locks held by other connections (see [`Pager::open_with_busy_timeout`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Busy` if a lock stays taken past the timeout, `NotADb` if the
+    /// file has no storage roots, and the pager's errors otherwise.
+    pub fn open_with_busy_timeout(
+        vfs: Arc<dyn Vfs>,
+        path: &Path,
+        mode: OpenMode,
+        busy_timeout: Duration,
+    ) -> Result<Self> {
+        let mut pager = Pager::open_with_busy_timeout(vfs, path, mode, busy_timeout)?;
         let header = pager.header().clone();
         if header.catalog_root == 0
             || header.node_root == 0
@@ -246,6 +264,17 @@ impl Database {
     ///   spilling; values below one row still spill one row at a time
     pub fn set_sort_memory(&mut self, bytes: usize) {
         self.sort_memory = bytes;
+    }
+
+    /// How long lock requests wait for other connections.
+    pub fn busy_timeout(&self) -> Duration {
+        self.pager.busy_timeout()
+    }
+
+    /// Set how long lock requests wait for other connections (see
+    /// [`Pager::set_busy_timeout`]).
+    pub fn set_busy_timeout(&mut self, timeout: Duration) {
+        self.pager.set_busy_timeout(timeout);
     }
 
     /// The catalog (for id lookups and DDL).

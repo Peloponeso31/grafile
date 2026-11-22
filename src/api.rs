@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::codegen;
 use crate::cypher;
@@ -202,8 +203,53 @@ impl Connection {
     }
 
     /// Open an existing database through a custom VFS.
+    ///
+    /// Fails with `Busy` at once if another connection holds the lock; use
+    /// [`Connection::open_with_busy_timeout`] to wait instead.
     pub fn open_with_vfs(vfs: Arc<dyn Vfs>, path: &Path, mode: OpenMode) -> Result<Self> {
-        let db = Database::open(vfs, path, mode)?;
+        Self::open_with_busy_timeout(vfs, path, mode, Duration::ZERO)
+    }
+
+    /// Open an existing database, waiting up to `timeout` whenever another
+    /// connection holds the lock, both now and for every later statement.
+    ///
+    /// # Arguments
+    ///
+    /// * `vfs` - Filesystem the database lives on
+    /// * `path` - Database file path
+    /// * `mode` - Read-only or read-write access
+    /// * `timeout` - Longest wait per lock request; zero fails at once
+    ///
+    /// # Errors
+    ///
+    /// Returns an error with code `Busy` if the lock stays taken past the
+    /// timeout, and the same errors as [`Connection::open_with_vfs`]
+    /// otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// use std::sync::Arc;
+    /// use std::time::Duration;
+    /// use grafile::api::Connection;
+    /// use grafile::vfs::{OpenMode, StdVfs};
+    ///
+    /// let conn = Connection::open_with_busy_timeout(
+    ///     Arc::new(StdVfs),
+    ///     Path::new("graph.db"),
+    ///     OpenMode::ReadWrite,
+    ///     Duration::from_secs(5),
+    /// )?;
+    /// # Ok::<(), grafile::Error>(())
+    /// ```
+    pub fn open_with_busy_timeout(
+        vfs: Arc<dyn Vfs>,
+        path: &Path,
+        mode: OpenMode,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let db = Database::open_with_busy_timeout(vfs, path, mode, timeout)?;
         Ok(Self {
             db,
             auto_commit: true,
@@ -252,6 +298,23 @@ impl Connection {
     /// [`crate::engine::DEFAULT_SORT_MEMORY`]).
     pub fn set_sort_memory(&mut self, bytes: usize) {
         self.db.set_sort_memory(bytes);
+    }
+
+    /// How long lock requests wait for other connections before failing
+    /// with `Busy` (zero by default).
+    pub fn busy_timeout(&self) -> Duration {
+        self.db.busy_timeout()
+    }
+
+    /// Set how long lock requests wait for other connections, as SQLite's
+    /// `sqlite3_busy_timeout` does. Waiting retries with backoff; once the
+    /// timeout passes the statement fails with `Busy`.
+    ///
+    /// # Arguments
+    ///
+    /// * `timeout` - Longest wait per lock request; zero fails at once
+    pub fn set_busy_timeout(&mut self, timeout: Duration) {
+        self.db.set_busy_timeout(timeout);
     }
 
     /// Run a Cypher query and return all result rows.
