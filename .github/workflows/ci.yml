@@ -39,6 +39,8 @@ jobs:
         run: cargo test --workspace
       - name: Seed script acceptance fixture
         run: cargo test --release --test seed_fixture -- --ignored
+      - name: Large-scale workloads
+        run: cargo test --release --test workloads -- --ignored
 
   bench-smoke:
     runs-on: ubuntu-latest
