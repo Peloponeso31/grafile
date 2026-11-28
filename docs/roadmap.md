@@ -111,7 +111,7 @@ applications build.
   each asserts its ids really cross the band. The suite found that reserved
   words were rejected as property keys after `.` (`line.order`), now fixed.
 
-### 9.3 Online backup — High
+### 9.3 Online backup — High [done]
 
 Copying the database file while a commit is in progress can produce a torn
 copy, so today an application must stop writing to back up safely.
@@ -125,6 +125,15 @@ copy, so today an application must stop writing to back up safely.
 - **Done when:** a property test interleaves commits with a running backup
   and every backup opens with a clean checker report and equals a committed
   state.
+- Delivered as `Pager::copy_to` (1 MiB sequential chunks read past the page
+  cache under the shared lock) and `Database::backup`, plus `.backup FILE` in
+  the shell. A backup is refused inside a transaction and onto the source
+  file. A new destination gets the copy by a rename that syncs its directory
+  on Unix (best effort, as in SQLite); an existing database is overwritten
+  in place by `Pager::overwrite_from`, under its exclusive lock and rollback
+  journal, so connections that have it open keep working.
+  `tests/backup.rs` takes a backup after every commit while the next one
+  runs and asserts each backup equals one committed state.
 
 ### 9.4 Decimal type — Medium
 

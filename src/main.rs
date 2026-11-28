@@ -5,6 +5,7 @@
 //! grafile [database] -c "QUERY"   run a single query
 //! grafile [database] script.cypher
 //! grafile check FILE [--rebuild]   verify integrity; exit status 1 on findings
+//! grafile backup SRC DST [--timeout MS]   write a checked copy while others write
 //! ```
 //!
 //! Options: `--readonly`, `--timeout MS`, `--param NAME=EXPR`, `--init FILE`,
@@ -65,6 +66,9 @@ fn run() -> Result<ExitCode> {
     if args.first().is_some_and(|arg| arg == "check") {
         return run_check(&args[1..]);
     }
+    if args.first().is_some_and(|arg| arg == "backup") {
+        return run_backup(&args[1..]);
+    }
     let cli = Cli::parse(&args)?;
     let path = cli.path.as_deref().unwrap_or("grafile.db");
     let mut conn = open_database(path, cli.readonly, cli.timeout)?;
@@ -94,7 +98,7 @@ fn run() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Command-line options of the shell (everything but `check`).
+/// Command-line options of the shell (everything but `check` and `backup`).
 #[derive(Debug, Default, PartialEq)]
 struct Cli {
     path: Option<String>,
@@ -214,6 +218,46 @@ fn run_check(args: &[String]) -> Result<ExitCode> {
     } else {
         ExitCode::from(1)
     })
+}
+
+/// `grafile backup SRC DST [--timeout MS]`: copy SRC to DST through
+/// [`Connection::backup`]. SRC opens read-write so a journal left by a crash
+/// is recovered rather than refusing the backup.
+fn run_backup(args: &[String]) -> Result<ExitCode> {
+    const USAGE: &str = "usage: grafile backup SRC DST [--timeout MS]";
+    let mut timeout = Duration::ZERO;
+    let mut paths: Vec<&str> = Vec::with_capacity(2);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--timeout" => timeout = parse_millis(args.next().context(USAGE)?)?,
+            path if paths.len() < 2 => paths.push(path),
+            other => anyhow::bail!("unexpected argument `{other}`; {USAGE}"),
+        }
+    }
+    let [src, dst] = paths[..] else {
+        anyhow::bail!(USAGE);
+    };
+    let mut conn = Connection::open_with_busy_timeout(
+        Arc::new(StdVfs),
+        Path::new(src),
+        OpenMode::ReadWrite,
+        timeout,
+    )
+    .with_context(|| format!("cannot open `{src}`"))?;
+    backup_database(&mut conn, dst)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Back up `conn` to `dst` with a progress bar, shared by `grafile backup`
+/// and `.backup`.
+fn backup_database(conn: &mut Connection, dst: &str) -> Result<()> {
+    let progress = record_progress("copying");
+    let outcome = conn
+        .database_mut()
+        .backup_with_progress(Path::new(dst), &progress);
+    progress.finish_and_clear();
+    outcome.with_context(|| format!("backup to `{dst}` failed"))
 }
 
 /// Progress over records for `check`; hidden when stderr is not a terminal.
@@ -761,6 +805,13 @@ fn run_dot_command(
                 }
                 Err(_) => println!("usage: .timeout MS"),
             },
+        },
+        ".backup" => match argument {
+            "" => println!("usage: .backup FILE"),
+            dst => {
+                backup_database(conn, dst)?;
+                settings.note(&format!("backed up to {dst}"));
+            }
         },
         ".clear" | ".cls" => clear_screen(),
         ".param" => run_param_command(conn, argument, settings)?,
@@ -1702,6 +1753,11 @@ const DOT_COMMANDS: &[(&str, &str, &str)] = &[
         ".timeout MS",
         "wait up to MS for locks held elsewhere (default 0)",
     ),
+    (
+        ".backup",
+        ".backup FILE",
+        "write a checked copy of the database to FILE",
+    ),
     (".clear", ".clear (.cls)", "clear the terminal screen"),
     (".cls", ".cls", "clear the terminal screen"),
     (".quit", ".quit (.exit)", "exit"),
@@ -1723,6 +1779,8 @@ usage:
   grafile [options] [database] script.cypher
   grafile check FILE [--rebuild]            verify integrity (exit status 1 on findings);
                                             --rebuild regenerates bitmaps and indexes
+  grafile backup SRC DST [--timeout MS]     copy SRC to DST while other connections
+                                            write; DST is checked before it is replaced
 
 options:
   --readonly            open an existing database read-only

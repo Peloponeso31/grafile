@@ -131,6 +131,7 @@ See `ffi/examples/example.dart` (requires `dart pub add ffi`).
 | `grafile_open_v2` | open with `GRAFILE_OPEN_*` flags |
 | `grafile_open_v3` | open with flags and a busy timeout in ms |
 | `grafile_busy_timeout` | wait up to N ms for locks before `GRAFILE_BUSY` |
+| `grafile_backup` | write a checked copy of the database while others keep writing |
 | `grafile_close` | close a handle (statements stay usable) |
 | `grafile_errcode` / `grafile_errmsg` | last error on a handle |
 | `grafile_exec` | run a statement, discard rows |

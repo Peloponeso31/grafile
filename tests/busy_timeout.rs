@@ -132,3 +132,23 @@ fn writer_waits_for_another_process_reader() {
     assert_eq!(count(&mut conn, "Mine"), 1);
     assert_clean(&mut conn);
 }
+
+#[test]
+fn backup_waits_for_another_process_writer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = create_db(dir.path());
+    let backup = dir.path().join("backup.db");
+    let mut conn = open_with(&path, SHORT).expect("open");
+    let mut holder = spawn_holder(&path, "write");
+
+    let err = conn.backup(&backup).expect_err("backup is busy");
+    assert_eq!(err.code(), ErrorCode::Busy);
+    assert!(!backup.exists(), "a failed backup leaves no file");
+    conn.set_busy_timeout(LONG);
+    conn.backup(&backup).expect("backup after the commit");
+
+    assert!(holder.wait().expect("holder exits").success());
+    let mut copy = open_with(&backup, SHORT).expect("open the backup");
+    assert_eq!(count(&mut copy, "Held"), 1);
+    assert_clean(&mut copy);
+}

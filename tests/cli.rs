@@ -227,6 +227,112 @@ fn check_exits_with_status_one_on_damage() {
 }
 
 #[test]
+fn backup_writes_a_checked_copy() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("live.db");
+    let db_arg = db.to_str().expect("utf-8 path");
+    let copy = dir.path().join("nested").join("copy.db");
+    let copy_arg = copy.to_str().expect("utf-8 path");
+    run(
+        &[db_arg, "-c", "UNWIND range(1, 300) AS i CREATE (:N {v: i})"],
+        None,
+    );
+
+    let output = run(&["backup", db_arg, copy_arg, "--timeout", "1000"], None);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let output = run(&["check", copy_arg], None);
+    assert!(
+        stdout(&output).contains("0 findings:"),
+        "{}",
+        stdout(&output)
+    );
+    let output = run(&[copy_arg, "-c", "MATCH (n:N) RETURN sum(n.v) AS s"], None);
+    assert!(stdout(&output).contains("45150"), "{}", stdout(&output));
+
+    let dot_copy = dir.path().join("dot.db");
+    let script = format!(".backup\n.backup {}\n", dot_copy.display());
+    let output = run(&[db_arg], Some(&script));
+    assert!(
+        stdout(&output).contains("usage: .backup FILE"),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(std::fs::read(&dot_copy).ok(), std::fs::read(&db).ok());
+
+    let output = run(&["backup", db_arg], None);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("usage: grafile backup"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn backup_rejects_bad_arguments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("args.db");
+    let db_arg = db.to_str().expect("utf-8 path");
+    let copy = dir.path().join("args-copy.db");
+    let copy_arg = copy.to_str().expect("utf-8 path");
+    let missing = dir.path().join("missing.db");
+    let missing_arg = missing.to_str().expect("utf-8 path");
+    run(&[db_arg, "-c", "CREATE (:N)"], None);
+
+    for (args, expected) in [
+        (
+            vec!["backup", db_arg, copy_arg, "--timeout", "soon"],
+            "expected milliseconds, got `soon`",
+        ),
+        (
+            vec!["backup", db_arg, copy_arg, "--timeout"],
+            "usage: grafile backup",
+        ),
+        (
+            vec!["backup", db_arg, copy_arg, "extra.db"],
+            "unexpected argument `extra.db`",
+        ),
+        (vec!["backup", missing_arg, copy_arg], "cannot open"),
+    ] {
+        let output = run(&args, None);
+
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            stderr(&output).contains(expected),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    assert!(!copy.exists());
+    assert!(!missing.exists(), "backup must not create its source");
+}
+
+#[test]
+fn dot_backup_works_read_only_and_survives_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("dot-ro.db");
+    let db_arg = db.to_str().expect("utf-8 path");
+    let copy = dir.path().join("dot-ro-copy.db");
+    run(&[db_arg, "-c", "CREATE (:N)"], None);
+    let script = format!(
+        ".backup {}\n.backup {}\nRETURN 41 + 1 AS answer;\n",
+        db.display(),
+        copy.display()
+    );
+
+    let output = run(&["--readonly", db_arg], Some(&script));
+
+    assert!(
+        stderr(&output).contains("onto itself"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).contains("42"), "{}", stdout(&output));
+    assert_eq!(std::fs::read(&copy).ok(), std::fs::read(&db).ok());
+}
+
+#[test]
 fn readonly_sessions_read_but_never_write_or_create() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("ro.db");

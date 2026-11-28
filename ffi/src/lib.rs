@@ -719,6 +719,23 @@ pub unsafe extern "C" fn grafile_busy_timeout(db: *mut GrafileDb, ms: c_int) -> 
     }
 }
 
+/// Write a consistent copy of the committed database to `dst_path` while
+/// other connections keep working; see [`Connection::backup`].
+///
+/// # Safety
+///
+/// `db` must be null or a valid handle; `dst_path` must be a valid UTF-8 C
+/// string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grafile_backup(db: *mut GrafileDb, dst_path: *const c_char) -> c_int {
+    unsafe {
+        with_connection(db, |conn| {
+            let dst = c_string(dst_path, "dst_path").map_err(grafile::Error::misuse)?;
+            conn.backup(dst)
+        })
+    }
+}
+
 /// Begin a write transaction.
 ///
 /// # Safety
@@ -1380,6 +1397,64 @@ mod tests {
         assert_eq!(unsafe { grafile_rollback(first) }, GRAFILE_OK);
         unsafe { grafile_close(first) };
         unsafe { grafile_close(second) };
+    }
+
+    #[test]
+    fn backup_writes_a_copy_that_opens() {
+        let db = TestDb::new("backup-src.db");
+        assert_eq!(db.exec("CREATE (:X {n: 1}), (:X {n: 2})"), GRAFILE_OK);
+        let dst = db._dir.path().join("backup-dst.db");
+        let c_dst = CString::new(dst.to_str().expect("path")).expect("cstring");
+
+        assert_eq!(unsafe { grafile_backup(db.db, c_dst.as_ptr()) }, GRAFILE_OK);
+        assert_eq!(
+            unsafe { grafile_backup(db.db, std::ptr::null()) },
+            GRAFILE_MISUSE
+        );
+
+        let mut copy: *mut GrafileDb = std::ptr::null_mut();
+        let code = unsafe { grafile_open(c_dst.as_ptr(), &mut copy, std::ptr::null_mut()) };
+        assert_eq!(code, GRAFILE_OK);
+        let copy = TestDb {
+            db: copy,
+            _dir: tempfile::tempdir().expect("tempdir"),
+        };
+        let json = copy.query_json("MATCH (n:X) RETURN sum(n.n) AS total");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(parsed[0]["total"], 3);
+    }
+
+    #[test]
+    fn backup_reports_misuse_and_busy() {
+        let db = TestDb::new("backup-codes.db");
+        assert_eq!(db.exec("CREATE (:X)"), GRAFILE_OK);
+        let src = db._dir.path().join("backup-codes.db");
+        let c_src = CString::new(src.to_str().expect("path")).expect("cstring");
+        let dst = db._dir.path().join("backup-codes-dst.db");
+        let c_dst = CString::new(dst.to_str().expect("path")).expect("cstring");
+        let mut other: *mut GrafileDb = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { grafile_open(c_src.as_ptr(), &mut other, std::ptr::null_mut()) },
+            GRAFILE_OK
+        );
+
+        assert_eq!(
+            unsafe { grafile_backup(std::ptr::null_mut(), c_dst.as_ptr()) },
+            GRAFILE_MISUSE
+        );
+        assert_eq!(unsafe { grafile_begin(db.db) }, GRAFILE_OK);
+        assert_eq!(
+            unsafe { grafile_backup(db.db, c_dst.as_ptr()) },
+            GRAFILE_MISUSE
+        );
+        assert_eq!(
+            unsafe { grafile_backup(other, c_dst.as_ptr()) },
+            GRAFILE_BUSY
+        );
+
+        assert_eq!(unsafe { grafile_rollback(db.db) }, GRAFILE_OK);
+        assert!(!dst.exists());
+        unsafe { grafile_close(other) };
     }
 
     #[test]

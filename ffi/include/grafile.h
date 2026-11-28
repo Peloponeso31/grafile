@@ -104,6 +104,19 @@ int grafile_open_v3(const char *path, int flags, int busy_timeout_ms,
 */
 int grafile_busy_timeout(GrafileDb *db, int ms);
 
+/*
+** Write a consistent copy of the committed database to dst_path while other
+** connections keep working. Writers wait only while pages are copied; the
+** copy is then checked before it reaches dst_path, so dst_path is never
+** partial. An existing database at dst_path is overwritten in place under its
+** own lock and journal, so handles that have it open see the backup.
+** Fails with GRAFILE_MISUSE inside a transaction, onto the database itself or
+** onto a database with another page size, GRAFILE_BUSY when a connection
+** holds either file past the busy timeout, and GRAFILE_CORRUPT when the copy
+** fails its integrity check or dst_path is a damaged database.
+*/
+int grafile_backup(GrafileDb *db, const char *dst_path);
+
 /* Close a handle. Statements obtained from it remain usable. */
 void grafile_close(GrafileDb *db);
 

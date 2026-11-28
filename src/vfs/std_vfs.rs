@@ -51,6 +51,23 @@ impl Vfs for StdVfs {
 
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
         std::fs::rename(from, to)?;
+        // A rename is durable only once its directory entry is synced. Unix
+        // allows opening a directory to fsync it; Windows does not. The sync
+        // is best effort, as in SQLite: the rename has already happened, so
+        // failing here would report an error for a completed replacement,
+        // and a directory without read permission cannot be opened at all.
+        #[cfg(unix)]
+        if let Some(parent) = to.parent() {
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(dir) = StdFile::open(dir) {
+                // `let _ =` discards the `Result` on purpose (best effort).
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 }

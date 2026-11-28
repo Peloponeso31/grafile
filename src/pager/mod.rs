@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use hashbrown::HashMap;
 use hashlink::LinkedHashSet;
+use indicatif::ProgressBar;
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::vfs::{File, LockLevel, OpenMode, Vfs, journal_path};
@@ -28,6 +29,9 @@ pub use header::{
 
 /// Default number of pages kept in the cache (16 MiB at 8 KiB pages).
 pub const DEFAULT_CACHE_PAGES: usize = 2048;
+
+/// Bytes read and written per step when copying the file for a backup.
+const COPY_CHUNK_BYTES: usize = 1 << 20;
 
 /// Offset of the freelist trunk's next pointer within the page.
 const FREELIST_NEXT_OFFSET: usize = header::PAGE_HEADER_SIZE;
@@ -64,6 +68,48 @@ struct WriteTxn {
     /// Whether commit began writing pages to the database file; a rollback
     /// after that point must replay the journal to undo them.
     pages_written: bool,
+}
+
+impl WriteTxn {
+    /// Write the journal header naming every record so far, then sync it.
+    /// From here on the journal is hot: a crash rolls the database back.
+    fn seal(&self, page_size: usize) -> Result<()> {
+        let mut header_block = vec![0u8; page_size];
+        journal::JournalHeader {
+            page_size: page_size as u32,
+            change_counter: self.header_snapshot.change_counter,
+            salt: self.salt,
+            record_count: self.record_count,
+        }
+        .encode(&mut header_block);
+        self.journal.write_at(&header_block, 0)?;
+        self.journal.sync_all()
+    }
+}
+
+/// Visit pages `1..=page_count` of `file` in chunks of whole pages of at
+/// most [`COPY_CHUNK_BYTES`] (at least one page), passing each chunk with
+/// the number of its first page. Memory stays at one chunk whatever the
+/// file size.
+fn for_each_chunk(
+    file: &dyn File,
+    page_size: usize,
+    page_count: u64,
+    mut visit: impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    let total_bytes = page_count * page_size as u64;
+    let chunk_len = COPY_CHUNK_BYTES.max(page_size) / page_size * page_size;
+    let mut buffer = vec![0u8; chunk_len];
+    let mut offset = 0u64;
+    while offset < total_bytes {
+        // `min` keeps the value at most `chunk_len`, so the cast is lossless.
+        let len = (total_bytes - offset).min(chunk_len as u64) as usize;
+        let chunk = &mut buffer[..len];
+        file.read_at(chunk, offset)?;
+        visit(offset / page_size as u64 + 1, chunk)?;
+        offset += len as u64;
+    }
+    Ok(())
 }
 
 /// Borrowed page contents plus the frame generation.
@@ -112,6 +158,9 @@ pub struct Pager {
     /// Bumped whenever a write transaction begins or ends; caches layered on
     /// top of the pager use it to invalidate themselves after rollback.
     txn_generation: u64,
+    /// Bumped whenever the file changed under this connection (another
+    /// connection committed, or a crashed writer's journal was replayed).
+    data_version: u64,
     /// How long a lock request retries while another connection holds it.
     busy_timeout: Duration,
 }
@@ -149,6 +198,7 @@ impl Pager {
             lock: LockState::None,
             writer_claim: None,
             txn_generation: 0,
+            data_version: 0,
             busy_timeout: Duration::ZERO,
         };
         pager.insert_clean(1, page_one.into_boxed_slice());
@@ -208,6 +258,7 @@ impl Pager {
             lock: LockState::None,
             writer_claim: None,
             txn_generation: 0,
+            data_version: 0,
             busy_timeout,
         };
         pager.insert_clean(1, page_one.into_boxed_slice());
@@ -327,6 +378,15 @@ impl Pager {
         self.txn_generation
     }
 
+    /// Counter that moves whenever the file changed under this connection,
+    /// like SQLite's `PRAGMA data_version`: another connection committed or
+    /// a crashed writer's journal was replayed. This connection's own
+    /// commits leave it unchanged. Layers above the pager compare it with a
+    /// value they saved to learn that their cached state is stale.
+    pub fn data_version(&self) -> u64 {
+        self.data_version
+    }
+
     /// How long a lock request waits for other connections before failing
     /// with `Busy`.
     pub fn busy_timeout(&self) -> Duration {
@@ -443,6 +503,7 @@ impl Pager {
 
     /// Discard every cached page and reload page 1 from disk.
     fn invalidate_cache(&mut self) -> Result<()> {
+        self.data_version = self.data_version.wrapping_add(1);
         self.cache.clear();
         self.clean_lru.clear();
         self.header_dirty = false;
@@ -467,6 +528,159 @@ impl Pager {
             self.lock = LockState::None;
         }
         Ok(())
+    }
+
+    /// Copy the committed database image into `dst`, holding the shared lock
+    /// for the duration of the copy so no commit can tear it.
+    ///
+    /// Pages are read straight from the file, bypassing the page cache, so
+    /// the copy does not evict this connection's working set. Writers wait
+    /// (up to their busy timeout) until the copy finishes. A read lock the
+    /// caller already holds stays held; otherwise the lock is released.
+    ///
+    /// # Arguments
+    ///
+    /// * `dst` - File to write the image into, at the same offsets
+    /// * `progress` - Bar whose length is set to the page count; it is left
+    ///   running so the caller can reuse it for a later stage
+    ///
+    /// # Returns
+    ///
+    /// The number of pages copied
+    ///
+    /// # Errors
+    ///
+    /// Returns `Misuse` inside a write transaction (the copy would omit its
+    /// uncommitted pages), `Busy` if a writer keeps the lock past the busy
+    /// timeout, and I/O errors from either file.
+    pub fn copy_to(&mut self, dst: &dyn File, progress: &ProgressBar) -> Result<u64> {
+        if self.txn.is_some() {
+            return Err(Error::misuse("cannot back up inside a write transaction"));
+        }
+        let already_locked = self.lock != LockState::None;
+        self.begin_read()?;
+        let copied = self.copy_pages(dst, progress);
+        if already_locked {
+            return copied;
+        }
+        let unlock = self.end_read();
+        let pages = copied?;
+        unlock?;
+        Ok(pages)
+    }
+
+    /// Copy pages `1..=page_count` into `dst`. Expects the shared lock held.
+    fn copy_pages(&self, dst: &dyn File, progress: &ProgressBar) -> Result<u64> {
+        let page_count = self.header.page_count;
+        let page_size = self.page_size as u64;
+        progress.set_length(page_count);
+        for_each_chunk(&*self.file, self.page_size, page_count, |first, chunk| {
+            dst.write_at(chunk, (first - 1) * page_size)?;
+            progress.inc(chunk.len() as u64 / page_size);
+            Ok(())
+        })?;
+        dst.set_len(page_count * page_size)?;
+        Ok(page_count)
+    }
+
+    /// Replace the whole database with the file `image`, the way a commit
+    /// changes pages: under the exclusive lock, after every current page is
+    /// in the rollback journal. A crash therefore leaves the old or the new
+    /// contents, and connections that have this file open read the new
+    /// contents at their next statement, as after any other commit.
+    ///
+    /// Page 1 of the image gets a change counter past this file's, so every
+    /// open connection notices the change; all other pages are copied as
+    /// they are.
+    ///
+    /// # Arguments
+    ///
+    /// * `image` - A complete database file with this file's page size
+    /// * `progress` - Bar whose length is set to the pages journaled and
+    ///   written; it is left running
+    ///
+    /// # Errors
+    ///
+    /// Returns `Misuse` if the page sizes differ or a write transaction is
+    /// open, `ReadOnly` if this pager is read-only, `Busy` if another
+    /// connection keeps the lock past the busy timeout, `NotADb` if `image`
+    /// is not a database, and I/O errors. On error the file is rolled back;
+    /// if even that fails, its hot journal rolls it back at the next open.
+    pub fn overwrite_from(&mut self, image: &dyn File, progress: &ProgressBar) -> Result<()> {
+        let mut header_bytes = vec![0u8; DB_HEADER_END];
+        image.read_at(&mut header_bytes, 0)?;
+        let image_header = DatabaseHeader::parse(&header_bytes)?;
+        if image_header.page_size as usize != self.page_size {
+            return Err(Error::misuse(format!(
+                "{} uses {}-byte pages but the copy uses {}-byte pages; \
+                 remove it or choose another path",
+                self.path.display(),
+                self.page_size,
+                image_header.page_size
+            )));
+        }
+        self.begin_write()?;
+        match self.overwrite_pages(image, image_header, progress) {
+            Ok(()) => self.finish_txn(true),
+            Err(err) => {
+                // Best effort: the original error is the one worth reporting.
+                let _ = self.finish_txn(false);
+                Err(err)
+            }
+        }
+    }
+
+    /// Journal every current page, then write `image` over the file.
+    /// Expects the write transaction [`Self::overwrite_from`] opened.
+    fn overwrite_pages(
+        &mut self,
+        image: &dyn File,
+        mut header: DatabaseHeader,
+        progress: &ProgressBar,
+    ) -> Result<()> {
+        let page_size = self.page_size;
+        let old_counter = self.header.change_counter;
+        let (old_count, new_count) = (self.header.page_count, header.page_count);
+        progress.set_length(old_count + new_count);
+        // Separate fields, so borrowing the file and the transaction at once
+        // is allowed (a `&self` method call would borrow all of `self`).
+        let file = &*self.file;
+        let txn = self
+            .txn
+            .as_mut()
+            .expect("overwrite_from opened a transaction");
+        for_each_chunk(file, page_size, old_count, |first, chunk| {
+            for (page_no, page) in (first..).zip(chunk.chunks_exact(page_size)) {
+                let page_no = u32::try_from(page_no)
+                    .map_err(|_| Error::corrupt("page number exceeds 32 bits"))?;
+                txn.journal_offset +=
+                    journal::write_record(txn.journal.as_ref(), page_no, page, txn.journal_offset)?;
+                txn.record_count += 1;
+            }
+            progress.inc((chunk.len() / page_size) as u64);
+            Ok(())
+        })?;
+        txn.seal(page_size)?;
+        txn.pages_written = true;
+        // Any value other than the cached ones makes readers drop their
+        // caches; keeping the image's own when it is already newer leaves an
+        // otherwise untouched copy byte-identical to its source.
+        if header.change_counter <= old_counter {
+            header.change_counter = old_counter.wrapping_add(1);
+        }
+        for_each_chunk(image, page_size, new_count, |first, chunk| {
+            if first == 1 {
+                let page_one = &mut chunk[..page_size];
+                write_header_page(page_one, &header)?;
+                write_page_checksum(page_one);
+            }
+            file.write_at(chunk, (first - 1) * page_size as u64)?;
+            progress.inc((chunk.len() / page_size) as u64);
+            Ok(())
+        })?;
+        file.set_len(new_count * page_size as u64)?;
+        file.sync_all()?;
+        self.invalidate_cache()
     }
 
     /// Begin a write transaction, acquiring the exclusive lock.
@@ -570,16 +784,7 @@ impl Pager {
             write_header_page(data, &header)?;
         }
         let txn = self.txn.as_mut().expect("txn present");
-        let mut header_block = vec![0u8; self.page_size];
-        journal::JournalHeader {
-            page_size: self.page_size as u32,
-            change_counter: txn.header_snapshot.change_counter,
-            salt: txn.salt,
-            record_count: txn.record_count,
-        }
-        .encode(&mut header_block);
-        txn.journal.write_at(&header_block, 0)?;
-        txn.journal.sync_all()?;
+        txn.seal(self.page_size)?;
         let dirty_pages: Vec<u32> = {
             let mut pages: Vec<u32> = self
                 .cache
@@ -1004,7 +1209,7 @@ fn write_header_page(page: &mut [u8], header: &DatabaseHeader) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vfs::mem::{FaultConfig, MemVfs, new_store};
+    use crate::vfs::mem::{FaultConfig, MemStore, MemVfs, new_store};
     use proptest::prelude::*;
 
     const PAGE_SIZE: u32 = 4096;
@@ -1684,5 +1889,305 @@ mod tests {
                 assert_eq!(byte, expected, "page {page} belongs to the same state");
             }
         }
+    }
+
+    #[test]
+    fn data_version_moves_only_for_other_connections_commits() {
+        let path = Path::new("data-version.db");
+        let vfs = shared_db(path);
+        let mut mine = open_with_timeout(&vfs, path, Duration::ZERO);
+        let mut other = open_with_timeout(&vfs, path, Duration::ZERO);
+        let commit_one_page = |pager: &mut Pager| {
+            pager.begin_write().expect("begin");
+            let page = pager.alloc_page().expect("alloc");
+            init_page(pager, page, PageType::TableLeaf).expect("init");
+            pager.commit().expect("commit");
+        };
+        let start = mine.data_version();
+
+        commit_one_page(&mut mine);
+        mine.begin_read().expect("read");
+        mine.end_read().expect("end read");
+        assert_eq!(mine.data_version(), start, "own commit");
+
+        commit_one_page(&mut other);
+        mine.begin_read().expect("read");
+        mine.end_read().expect("end read");
+        assert_ne!(mine.data_version(), start, "another connection's commit");
+    }
+
+    /// A committed pager over `vfs` with `pages` initialized data pages.
+    fn pager_with_pages(vfs: Arc<dyn Vfs>, path: &Path, pages: u32) -> Pager {
+        let mut pager = create_pager(vfs, path);
+        pager.begin_write().expect("begin");
+        for _ in 0..pages {
+            let page = pager.alloc_page().expect("alloc");
+            init_page(&mut pager, page, PageType::TableLeaf).expect("init");
+        }
+        pager.commit().expect("commit");
+        pager
+    }
+
+    #[test]
+    fn copy_to_reproduces_the_committed_file() {
+        // More pages than one copy chunk holds, to cross a chunk boundary.
+        let pages = (COPY_CHUNK_BYTES / PAGE_SIZE as usize) as u32 + 3;
+        let path = Path::new("copy-src.db");
+        let vfs = Arc::new(MemVfs::new());
+        let mut pager = pager_with_pages(vfs.clone(), path, pages);
+        let dst_path = Path::new("copy-dst.db");
+        let dst = vfs.open(dst_path, OpenMode::Create).expect("dst");
+
+        let copied = pager.copy_to(&*dst, &ProgressBar::hidden()).expect("copy");
+
+        assert_eq!(copied, u64::from(pages) + 1);
+        assert_eq!(vfs.contents(dst_path), vfs.contents(path));
+    }
+
+    #[test]
+    fn copy_to_leaves_the_progress_bar_running() {
+        let vfs = Arc::new(MemVfs::new());
+        let mut pager = pager_with_pages(vfs.clone(), Path::new("copy-bar.db"), 3);
+        let dst = vfs
+            .open(Path::new("copy-bar-dst.db"), OpenMode::Create)
+            .expect("dst");
+        let progress = ProgressBar::hidden();
+
+        pager.copy_to(&*dst, &progress).expect("copy");
+
+        assert!(!progress.is_finished(), "the caller owns the bar");
+    }
+
+    /// Commit one data page to `path`, then crash a second writer midway
+    /// through a commit that changed it, leaving a hot journal behind.
+    /// Returns the file as it was before the crash.
+    fn crash_mid_commit(store: &MemStore, path: &Path) -> Vec<u8> {
+        drop(pager_with_pages(
+            Arc::new(MemVfs::from_store(store.clone())),
+            path,
+            1,
+        ));
+        let vfs = MemVfs::from_store(store.clone());
+        let committed = vfs.contents(path).expect("committed file");
+        let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
+        let mut writer = Pager::open(shared, path, OpenMode::ReadWrite).expect("writer");
+        writer.begin_write().expect("begin");
+        {
+            let data = writer.page_mut(2).expect("mutate");
+            data[100] = 0xEE;
+            write_page_checksum(data);
+        }
+        vfs.inject_fault(FaultConfig {
+            fail_after_ops: Some(6),
+            torn_write: false,
+        });
+        writer.commit().expect_err("crash");
+        drop(writer);
+        vfs.clear_fault();
+        committed
+    }
+
+    #[test]
+    fn copy_to_recovers_a_hot_journal_before_copying() {
+        let store = new_store();
+        let path = Path::new("copy-hot.db");
+        let committed = crash_mid_commit(&store, path);
+        let vfs = Arc::new(MemVfs::from_store(store));
+        assert!(
+            vfs.exists(&journal_path(path)).expect("exists"),
+            "hot journal"
+        );
+        assert_ne!(vfs.contents(path), Some(committed.clone()), "torn file");
+        let mut pager = Pager::open(vfs.clone(), path, OpenMode::ReadWrite).expect("open");
+        let dst_path = Path::new("copy-hot-dst.db");
+        let dst = vfs.open(dst_path, OpenMode::Create).expect("dst");
+
+        pager.copy_to(&*dst, &ProgressBar::hidden()).expect("copy");
+
+        assert_eq!(vfs.contents(dst_path), Some(committed));
+        assert!(!vfs.exists(&journal_path(path)).expect("exists"));
+    }
+
+    #[test]
+    fn read_only_copy_to_refuses_a_hot_journal() {
+        let store = new_store();
+        let path = Path::new("copy-hot-ro.db");
+        crash_mid_commit(&store, path);
+        let vfs = Arc::new(MemVfs::from_store(store));
+        let dst = vfs
+            .open(Path::new("copy-hot-ro-dst.db"), OpenMode::Create)
+            .expect("dst");
+
+        let err = Pager::open(vfs.clone(), path, OpenMode::ReadOnly)
+            .and_then(|mut pager| pager.copy_to(&*dst, &ProgressBar::hidden()))
+            .expect_err("needs recovery");
+
+        assert_eq!(err.code(), ErrorCode::ReadOnly);
+        assert!(vfs.exists(&journal_path(path)).expect("exists"));
+    }
+
+    #[test]
+    fn overwrite_from_leaves_the_old_or_the_new_file_whatever_fails() {
+        let (path, image_path) = (Path::new("target.db"), Path::new("image.db"));
+        let page = PAGE_SIZE as usize;
+        for fail_after in 0u64.. {
+            assert!(fail_after < 10_000, "the overwrite never completed");
+            let store = new_store();
+            drop(pager_with_pages(
+                Arc::new(MemVfs::from_store(store.clone())),
+                path,
+                3,
+            ));
+            drop(pager_with_pages(
+                Arc::new(MemVfs::from_store(store.clone())),
+                image_path,
+                40,
+            ));
+            let vfs = MemVfs::from_store(store.clone());
+            let old = vfs.contents(path).expect("old file");
+            let new = vfs.contents(image_path).expect("image");
+            let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
+            let mut target = Pager::open(shared.clone(), path, OpenMode::ReadWrite).expect("open");
+            let image = shared.open(image_path, OpenMode::ReadOnly).expect("image");
+            vfs.inject_fault(FaultConfig {
+                fail_after_ops: Some(fail_after),
+                torn_write: false,
+            });
+
+            let outcome = target.overwrite_from(&*image, &ProgressBar::hidden());
+
+            drop((target, image));
+            vfs.clear_fault();
+            // Opening replays a hot journal left by the failure.
+            let reopened = Pager::open(
+                Arc::new(MemVfs::from_store(store)),
+                path,
+                OpenMode::ReadWrite,
+            )
+            .expect("reopen");
+            let now = vfs.contents(path).expect("file");
+            let is_new = now.len() == new.len() && now[page..] == new[page..];
+            let is_old = now[..old.len()] == old[..] && reopened.header().page_count == 4;
+            assert!(
+                is_new || is_old,
+                "torn file after failing at op {fail_after}"
+            );
+            if outcome.is_ok() {
+                assert!(is_new, "success must leave the new contents");
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn copy_to_is_refused_inside_a_write_transaction() {
+        let vfs = Arc::new(MemVfs::new());
+        let mut pager = create_pager(vfs.clone(), Path::new("copy-txn.db"));
+        let dst = vfs
+            .open(Path::new("copy-txn-dst.db"), OpenMode::Create)
+            .expect("dst");
+        pager.begin_write().expect("begin");
+
+        let err = pager
+            .copy_to(&*dst, &ProgressBar::hidden())
+            .expect_err("in txn");
+
+        assert_eq!(err.code(), ErrorCode::Misuse);
+        pager.rollback().expect("rollback");
+    }
+
+    #[test]
+    fn copy_to_releases_the_lock_when_the_destination_fails() {
+        let path = Path::new("copy-fault.db");
+        let vfs = shared_db(path);
+        let mut source = open_with_timeout(&vfs, path, Duration::ZERO);
+        let mut writer = open_with_timeout(&vfs, path, Duration::ZERO);
+        // The destination lives on its own VFS so only its writes fail.
+        let dst_vfs = MemVfs::new();
+        let dst = dst_vfs
+            .open(Path::new("dst.db"), OpenMode::Create)
+            .expect("dst");
+        dst_vfs.inject_fault(FaultConfig {
+            fail_after_ops: Some(0),
+            torn_write: false,
+        });
+
+        source
+            .copy_to(&*dst, &ProgressBar::hidden())
+            .expect_err("destination fails");
+
+        writer.begin_write().expect("the shared lock was released");
+        writer.rollback().expect("rollback");
+    }
+
+    #[test]
+    fn writer_is_busy_while_a_copy_holds_the_lock() {
+        let path = Path::new("copy-busy.db");
+        let vfs = shared_db(path);
+        let mut source = open_with_timeout(&vfs, path, Duration::ZERO);
+        let mut writer = open_with_timeout(&vfs, path, Duration::ZERO);
+        // A destination whose writes call back into the writer models a
+        // commit attempt landing in the middle of the copy.
+        struct Probe<'a> {
+            inner: Box<dyn File>,
+            writer: std::sync::Mutex<&'a mut Pager>,
+            outcome: std::sync::Mutex<Option<Result<()>>>,
+        }
+        impl File for Probe<'_> {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+                self.inner.read_at(buf, offset)
+            }
+            fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+                let mut writer = self.writer.lock().expect("writer");
+                *self.outcome.lock().expect("outcome") = Some(writer.begin_write());
+                self.inner.write_at(buf, offset)
+            }
+            fn size(&self) -> Result<u64> {
+                self.inner.size()
+            }
+            fn set_len(&self, len: u64) -> Result<()> {
+                self.inner.set_len(len)
+            }
+            fn sync_data(&self) -> Result<()> {
+                self.inner.sync_data()
+            }
+            fn sync_all(&self) -> Result<()> {
+                self.inner.sync_all()
+            }
+            fn lock(&self, level: LockLevel) -> Result<()> {
+                self.inner.lock(level)
+            }
+            fn unlock(&self, level: LockLevel) -> Result<()> {
+                self.inner.unlock(level)
+            }
+            fn path(&self) -> &Path {
+                self.inner.path()
+            }
+        }
+        let probe = Probe {
+            inner: vfs
+                .open(Path::new("probe.db"), OpenMode::Create)
+                .expect("dst"),
+            writer: std::sync::Mutex::new(&mut writer),
+            outcome: std::sync::Mutex::new(None),
+        };
+
+        source
+            .copy_to(&probe, &ProgressBar::hidden())
+            .expect("copy");
+
+        let outcome = probe
+            .outcome
+            .lock()
+            .expect("outcome")
+            .take()
+            .expect("probed");
+        assert_eq!(
+            outcome.expect_err("copy holds the lock").code(),
+            ErrorCode::Busy
+        );
+        drop(probe);
+        writer.begin_write().expect("free after the copy");
+        writer.rollback().expect("rollback");
     }
 }

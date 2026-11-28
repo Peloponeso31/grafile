@@ -179,6 +179,12 @@ impl Vfs for MemVfs {
         Ok(store.contains_key(path))
     }
 
+    /// Paths are plain keys in the store, so there are no directories to
+    /// create (the default would create them on the real filesystem).
+    fn create_dir_all(&self, _path: &Path) -> Result<()> {
+        Ok(())
+    }
+
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
         let mut store = self.store.lock().expect("store mutex poisoned");
         if let Some(data) = store.remove(from) {

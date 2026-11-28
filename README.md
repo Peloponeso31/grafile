@@ -97,6 +97,7 @@ $ grafile social.grafile                    # interactive shell (creates the fil
 $ grafile social.grafile -c "MATCH (n) RETURN count(n)"   # one query, then exit
 $ grafile social.grafile import.cypher      # run a script of ;-separated statements
 $ grafile check social.grafile              # verify integrity, read-only
+$ grafile backup social.grafile copy.grafile   # consistent copy while others write
 ```
 
 Statements in the shell end with `;` or an empty line. Input is
@@ -127,6 +128,7 @@ under two seconds.
 | `.pretty on\|off` | render nodes and relationships as highlighted JSON |
 | `.colors on\|off`, `.timer on\|off` | highlighting and per-query timing |
 | `.timeout MS` | wait up to MS for locks held by other connections (no argument shows it) |
+| `.backup FILE` | write a checked copy of the database to FILE |
 | `.read FILE` | run a script |
 | `.clear`, `.help`, `.quit` | housekeeping |
 
@@ -174,6 +176,20 @@ $ grafile check social.grafile
 `grafile check FILE --rebuild` regenerates bitmaps and indexes from the
 records in one transaction and checks again. Records themselves are never
 rewritten: damaged primary data is reported, not guessed at.
+
+### Backing up
+
+`grafile backup SRC DST [--timeout MS]` copies a live database without
+pausing the application. Pages are copied under a shared lock, so writers wait
+only while the file is read. The copy is then synced and checked with the
+integrity checker before it reaches `DST`, so `DST` is either the previous file
+or a complete, checked snapshot of one committed state, never a partial copy.
+A new `DST` gets the copy by an atomic rename. An existing database is
+overwritten in place under its own lock and rollback journal, like a commit,
+so applications that have it open see the backup at their next statement.
+`--timeout` waits for a writer that holds the lock, as in the shell. The same
+backup is available as `.backup FILE` in the shell, `Connection::backup` in
+Rust and `grafile_backup()` in C.
 
 ## Cypher at a glance
 
@@ -285,6 +301,10 @@ once with `Busy`. `Connection::set_busy_timeout` (or
 `Connection::open_with_busy_timeout`, which also covers the open) makes it
 retry with backoff for up to the given time first, like SQLite's busy
 timeout.
+
+`Connection::backup(path)` writes a consistent, checked copy of the committed
+database while other connections keep writing (see
+[Backing up](#backing-up)).
 
 Every error carries an `ErrorCode` (`Syntax`, `Constraint`, `Busy`,
 `Corrupt`, ...) and a message; `query_with_phase` also tells compile-time
