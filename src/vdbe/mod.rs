@@ -1816,8 +1816,19 @@ impl<'a> Executor<'a> {
             Op::BatchCommit { rows } => {
                 self.batch_rows += 1;
                 if self.batch_rows.is_multiple_of(u64::from((*rows).max(1))) {
+                    let data_version = self.db.data_version();
                     self.db.commit()?;
                     self.db.begin_write()?;
+                    // Another writer may commit between the two calls, and
+                    // this statement's open cursors still walk the old trees.
+                    if self.db.data_version() != data_version {
+                        return Err(Error::new(
+                            ErrorCode::Busy,
+                            "another connection wrote between batches of \
+                             CALL { ... } IN TRANSACTIONS; the batches already \
+                             committed stay committed",
+                        ));
+                    }
                 }
             }
             Op::AggregateOpen { cursor } => {

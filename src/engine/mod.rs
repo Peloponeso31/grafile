@@ -6,6 +6,7 @@
 //! All mutations must run inside a write transaction; [`Database::write`]
 //! wraps a closure in begin/commit with automatic rollback on error.
 
+mod backup;
 mod integrity;
 #[cfg(test)]
 mod model_tests;
@@ -53,6 +54,35 @@ pub struct Database {
     deleted_edges: std::collections::HashMap<u64, u32>,
     /// Bytes an unbounded sort or `DISTINCT` buffers before spilling a run.
     sort_memory: usize,
+    /// The pager's [`Pager::data_version`] when the trees and catalog were
+    /// last brought up to date with the file.
+    seen_data_version: u64,
+    /// Schema-bearing header fields as of the last catalog load or commit.
+    schema_fingerprint: SchemaFingerprint,
+    /// Bumped on every catalog reload; see [`Database::schema_version`].
+    schema_version: u64,
+}
+
+/// The header fields that move when the catalog changes, the counterpart of
+/// SQLite's schema cookie. DDL bumps `schema_generation`; a new label, edge
+/// type or property key only advances its id counter, so those count too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SchemaFingerprint {
+    generation: u32,
+    next_label_id: u32,
+    next_type_id: u32,
+    next_key_id: u32,
+}
+
+impl SchemaFingerprint {
+    fn of(header: &DatabaseHeader) -> Self {
+        Self {
+            generation: header.schema_generation,
+            next_label_id: header.next_label_id,
+            next_type_id: header.next_type_id,
+            next_key_id: header.next_key_id,
+        }
+    }
 }
 
 /// Default sort budget: 256 MiB of buffered rows before spilling.
@@ -170,16 +200,7 @@ impl Database {
             header.fragment_root = fragments.root();
         });
         pager.commit()?;
-        Ok(Self {
-            pager,
-            catalog,
-            nodes,
-            edges,
-            fragments,
-            deleted_nodes: std::collections::HashSet::new(),
-            deleted_edges: std::collections::HashMap::new(),
-            sort_memory: DEFAULT_SORT_MEMORY,
-        })
+        Ok(Self::assemble(pager, catalog, nodes, edges, fragments))
     }
 
     /// Open an existing database file, failing with `Busy` at once if
@@ -217,7 +238,21 @@ impl Database {
         let nodes = Btree::from_root(header.node_root, TreeKind::Table);
         let edges = Btree::from_root(header.edge_root, TreeKind::Table);
         let fragments = FragmentStore::open(header.fragment_root);
-        Ok(Self {
+        Ok(Self::assemble(pager, catalog, nodes, edges, fragments))
+    }
+
+    /// Build a `Database` whose trees and catalog match the pager's file.
+    fn assemble(
+        pager: Pager,
+        catalog: Catalog,
+        nodes: Btree,
+        edges: Btree,
+        fragments: FragmentStore,
+    ) -> Self {
+        Self {
+            seen_data_version: pager.data_version(),
+            schema_fingerprint: SchemaFingerprint::of(pager.header()),
+            schema_version: 0,
             pager,
             catalog,
             nodes,
@@ -226,7 +261,7 @@ impl Database {
             deleted_nodes: std::collections::HashSet::new(),
             deleted_edges: std::collections::HashMap::new(),
             sort_memory: DEFAULT_SORT_MEMORY,
-        })
+        }
     }
 
     /// The database schema.
@@ -318,17 +353,61 @@ impl Database {
     }
 
     /// Begin a write transaction.
+    ///
+    /// Like [`Self::begin_read`], it first catches up with commits made by
+    /// other connections, so the transaction builds on the current trees.
     pub fn begin_write(&mut self) -> Result<()> {
-        self.pager.begin_write()
+        self.pager.begin_write()?;
+        if let Err(err) = self.refresh_if_stale() {
+            let _ = self.pager.rollback();
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Acquire the shared read lock for one statement (idempotent).
     ///
     /// On the first acquisition the pager recovers a hot journal left by a
-    /// crashed writer and refreshes stale cache entries after another
-    /// connection's commit.
+    /// crashed writer and drops pages cached before another connection's
+    /// commit; the tree roots and, if the schema changed, the catalog are
+    /// then reloaded to match.
     pub fn begin_read(&mut self) -> Result<()> {
-        self.pager.begin_read()
+        self.pager.begin_read()?;
+        if let Err(err) = self.refresh_if_stale() {
+            let _ = self.pager.end_read();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Counter that moves whenever another connection's commit (or a
+    /// journal replay) changed the file under this one; see
+    /// [`Pager::data_version`].
+    pub fn data_version(&self) -> u64 {
+        self.pager.data_version()
+    }
+
+    /// Counter bumped each time the in-memory catalog is reloaded, because
+    /// another connection changed the schema or a transaction rolled back.
+    /// A plan made under an older value may hold stale label, type, key or
+    /// index ids and must be made again.
+    pub fn schema_version(&self) -> u64 {
+        self.schema_version
+    }
+
+    /// Bring the trees and catalog up to date after the file changed under
+    /// this connection. Expects a lock held, so the header is current.
+    fn refresh_if_stale(&mut self) -> Result<()> {
+        let data_version = self.pager.data_version();
+        if data_version == self.seen_data_version {
+            return Ok(());
+        }
+        if SchemaFingerprint::of(self.pager.header()) != self.schema_fingerprint {
+            self.reload_catalog()?;
+        }
+        self.reload_roots();
+        self.seen_data_version = data_version;
+        Ok(())
     }
 
     /// Release the shared read lock if held.
@@ -363,7 +442,10 @@ impl Database {
             header.edge_root = edge_root;
             header.fragment_root = fragment_root;
         });
-        self.pager.commit()
+        self.pager.commit()?;
+        // The catalog in memory already holds this transaction's changes.
+        self.schema_fingerprint = SchemaFingerprint::of(self.pager.header());
+        Ok(())
     }
 
     /// Roll back the active write transaction and reload in-memory state.
@@ -388,12 +470,25 @@ impl Database {
     }
 
     fn reload(&mut self) -> Result<()> {
-        let header = self.pager.header().clone();
-        self.catalog = Catalog::open(&mut self.pager, header.catalog_root)?;
+        self.reload_catalog()?;
+        self.reload_roots();
+        Ok(())
+    }
+
+    fn reload_catalog(&mut self) -> Result<()> {
+        let catalog_root = self.pager.header().catalog_root;
+        self.catalog = Catalog::open(&mut self.pager, catalog_root)?;
+        self.schema_fingerprint = SchemaFingerprint::of(self.pager.header());
+        self.schema_version = self.schema_version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Point the trees at the roots in the header and drop cached fragments.
+    fn reload_roots(&mut self) {
+        let header = self.pager.header();
         self.nodes = Btree::from_root(header.node_root, TreeKind::Table);
         self.edges = Btree::from_root(header.edge_root, TreeKind::Table);
         self.fragments = FragmentStore::open(header.fragment_root);
-        Ok(())
     }
 
     /// Read a node record.
@@ -2844,6 +2939,58 @@ mod tests {
 
     fn temp_db() -> Database {
         Database::create(Arc::new(MemVfs::new()), Path::new("engine.db"), 4096).expect("create db")
+    }
+
+    /// Commit `count` new `:Item` nodes through `db`.
+    fn add_items(db: &mut Database, count: usize) {
+        db.write(|db| {
+            let label = db.ensure_label("Item")?;
+            (0..count).try_for_each(|_| db.create_node(&[label], vec![]).map(drop))
+        })
+        .expect("add items");
+    }
+
+    /// Take and release the shared lock, as a read statement does.
+    fn read_statement(db: &mut Database) {
+        db.begin_read().expect("begin read");
+        db.end_read().expect("end read");
+    }
+
+    #[test]
+    fn refresh_reloads_the_catalog_only_when_the_schema_moved() {
+        let vfs = Arc::new(MemVfs::new());
+        let path = Path::new("refresh.db");
+        let mut first = Database::create(vfs.clone(), path, 4096).expect("create");
+        add_items(&mut first, 1);
+        let mut second = Database::open(vfs, path, OpenMode::ReadWrite).expect("open");
+        let initial_root = second.nodes.root();
+        let schema_version = second.schema_version();
+
+        add_items(&mut first, 2_000);
+        read_statement(&mut second);
+
+        assert_ne!(first.nodes.root(), initial_root, "the root must have moved");
+        assert_eq!(second.nodes.root(), first.nodes.root());
+        assert_eq!(second.schema_version(), schema_version, "data-only commit");
+
+        first
+            .write(|db| db.ensure_label("Fresh").map(drop))
+            .expect("new label");
+        read_statement(&mut second);
+
+        assert_ne!(second.schema_version(), schema_version);
+        assert!(second.label_id("Fresh").is_some());
+    }
+
+    #[test]
+    fn own_commits_do_not_reload_the_catalog() {
+        let mut db = temp_db();
+        let schema_version = db.schema_version();
+
+        add_items(&mut db, 10);
+        read_statement(&mut db);
+
+        assert_eq!(db.schema_version(), schema_version);
     }
 
     /// The recursive depth-first enumeration the streaming expansion

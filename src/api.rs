@@ -317,6 +317,42 @@ impl Connection {
         self.db.set_busy_timeout(timeout);
     }
 
+    /// Write a consistent copy of the committed database to `path` while
+    /// other connections keep working, as SQLite's backup API does.
+    ///
+    /// The pages are copied under the shared lock, so writers wait (up to
+    /// their busy timeout) only for the copy itself. The copy is then synced
+    /// and checked with the integrity checker. A new `path` receives it by an
+    /// atomic rename; an existing database there is overwritten in place
+    /// under its own lock and rollback journal, so connections that have it
+    /// open see the backup at their next statement. `path` is never a
+    /// partial or unchecked file.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Destination file; an existing file there is replaced
+    ///
+    /// # Errors
+    ///
+    /// Returns `Misuse` inside a transaction, when `path` is this database,
+    /// or when `path` is a database with another page size; `Busy` when a
+    /// connection keeps either file locked past the busy timeout; `Corrupt`
+    /// when the copy fails its integrity check or `path` is a damaged
+    /// database; and I/O errors. On any error `path` keeps its contents.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use grafile::api::Connection;
+    ///
+    /// let mut conn = Connection::open("graph.db")?;
+    /// conn.backup("graph-backup.db")?;
+    /// # Ok::<(), grafile::Error>(())
+    /// ```
+    pub fn backup(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        self.db.backup(path.as_ref())
+    }
+
     /// Run a Cypher query and return all result rows.
     pub fn query(&mut self, source: &str, params: &Params) -> Result<Rows> {
         self.query_with_phase(source, params)
@@ -358,21 +394,50 @@ impl Connection {
                 });
             }
         };
-        let prepared =
-            planner::plan_query(&mut self.db, &parsed, params.values()).map_err(compile)?;
-        let program = codegen::compile(&prepared).map_err(compile)?;
+        let plan = |db: &mut Database| {
+            planner::plan_query(db, &parsed, params.values())
+                .and_then(|prepared| codegen::compile(&prepared))
+                .map_err(compile)
+        };
         let started = self.db.in_write_txn();
-        if program.batch_transactions && (started || !self.auto_commit) {
-            return Err(runtime(Error::misuse(
-                "CALL { ... } IN TRANSACTIONS cannot run inside an explicit transaction",
-            )));
-        }
-        let read_lock = !program.mutating && !started;
-        if read_lock {
+        // Plan under the shared lock, which first catches up with other
+        // connections' commits, so the plan sees the current schema (SQLite
+        // likewise prepares against a schema checked under a lock). An open
+        // write transaction is already current.
+        if !started {
             self.db.begin_read().map_err(runtime)?;
         }
-        if program.mutating && !started && self.auto_commit {
+        let planned = plan(&mut self.db).and_then(|program| {
+            if program.batch_transactions && (started || !self.auto_commit) {
+                return Err(runtime(Error::misuse(
+                    "CALL { ... } IN TRANSACTIONS cannot run inside an explicit transaction",
+                )));
+            }
+            Ok(program)
+        });
+        let read_lock = planned.as_ref().is_ok_and(|program| !program.mutating) && !started;
+        if !started && !read_lock {
+            let _ = self.db.end_read();
+        }
+        let mut program = planned?;
+        let auto_write = program.mutating && !started && self.auto_commit;
+        if auto_write {
+            let schema_version = self.db.schema_version();
             self.db.begin_write().map_err(runtime)?;
+            // Another connection may change the schema between releasing the
+            // shared lock and taking the exclusive one. The lock is held now,
+            // so one more plan is current (where SQLite re-prepares on
+            // SQLITE_SCHEMA). Whether a query mutates depends only on its
+            // text, so the lock still fits the new plan.
+            if self.db.schema_version() != schema_version {
+                match plan(&mut self.db) {
+                    Ok(replanned) => program = replanned,
+                    Err(err) => {
+                        let _ = self.db.rollback();
+                        return Err(err);
+                    }
+                }
+            }
         }
         let result = vdbe::execute(&mut self.db, &program);
         if read_lock {
@@ -380,7 +445,7 @@ impl Connection {
         }
         match result {
             Ok(rows) => {
-                if program.mutating && !started && self.auto_commit {
+                if auto_write {
                     self.db.commit().map_err(runtime)?;
                 }
                 Ok(Rows {
@@ -390,7 +455,7 @@ impl Connection {
                 })
             }
             Err(error) => {
-                if program.mutating && !started && self.auto_commit {
+                if auto_write {
                     let _ = self.db.rollback();
                 }
                 Err(runtime(error))
@@ -451,7 +516,16 @@ impl Connection {
             cypher::Statement::Ddl(ddl) => return Ok(ddl.describe()),
             cypher::Statement::Explain(inner) => return self.explain_statement(*inner, params),
         };
-        let prepared = planner::plan_query(&mut self.db, &parsed, params)?;
+        // As for a query: plan under the shared lock, against a current schema.
+        let read_lock = !self.db.in_write_txn();
+        if read_lock {
+            self.db.begin_read()?;
+        }
+        let prepared = planner::plan_query(&mut self.db, &parsed, params);
+        if read_lock {
+            self.db.end_read()?;
+        }
+        let prepared = prepared?;
         let mut out = String::new();
         planner::explain(&prepared.plan, 0, &mut out);
         Ok(out)

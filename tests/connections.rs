@@ -1,0 +1,203 @@
+//! Several connections on one file: each sees the others' commits, both data
+//! and schema, and builds on them without damaging the file.
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use grafile::ErrorCode;
+use grafile::api::Connection;
+use grafile::vfs::{OpenMode, StdVfs};
+use support::query;
+
+/// Long enough that no connection gives up while another holds the lock.
+const WAIT: Duration = Duration::from_secs(30);
+
+/// Enough nodes to split the node tree's root several times.
+const INSERT_FOO: &str = "UNWIND range(1, 3000) AS i CREATE (:Foo {i: i})";
+
+fn open(path: &Path) -> Connection {
+    Connection::open_with_busy_timeout(Arc::new(StdVfs), path, OpenMode::ReadWrite, WAIT)
+        .expect("open")
+}
+
+/// A new database holding one `:Seed` node, inside `dir`.
+fn create(dir: &tempfile::TempDir) -> PathBuf {
+    let path = dir.path().join("shared.db");
+    Connection::create(&path)
+        .expect("create")
+        .execute("CREATE (:Seed)")
+        .expect("seed");
+    path
+}
+
+/// The single value of a one-row, one-column query.
+fn scalar(conn: &mut Connection, source: &str) -> String {
+    let rows = query(conn, source);
+    let [row] = &rows[..] else {
+        panic!("one row expected from {source}, got {rows:?}");
+    };
+    row[0].clone()
+}
+
+fn assert_clean(path: &Path) {
+    let mut conn = open(path);
+    let report = conn.database_mut().check_integrity().expect("check");
+    assert!(report.is_clean(), "{report}");
+}
+
+#[test]
+fn reads_see_commits_that_move_roots_and_add_labels() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = create(&dir);
+    let mut writer = open(&path);
+    let mut reader = open(&path);
+    assert_eq!(scalar(&mut reader, "MATCH (n) RETURN count(n)"), "1");
+
+    writer.execute(INSERT_FOO).expect("insert");
+
+    assert_eq!(scalar(&mut reader, "MATCH (n:Foo) RETURN count(n)"), "3000");
+    assert_eq!(scalar(&mut reader, "MATCH (n) RETURN count(n)"), "3001");
+}
+
+#[test]
+fn writes_build_on_commits_from_another_connection() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = create(&dir);
+    let mut first = open(&path);
+    let mut second = open(&path);
+    assert_eq!(scalar(&mut second, "MATCH (n) RETURN count(n)"), "1");
+
+    first.execute(INSERT_FOO).expect("first writes");
+    second
+        .execute("UNWIND range(1, 50) AS i CREATE (:Bar {i: i})")
+        .expect("second writes on top");
+    first
+        .execute("UNWIND range(1, 10) AS i CREATE (:Baz {i: i})")
+        .expect("first writes on top again");
+
+    let mut fresh = open(&path);
+    for (label, count) in [("Foo", "3000"), ("Bar", "50"), ("Baz", "10")] {
+        let source = format!("MATCH (n:{label}) RETURN count(n)");
+        assert_eq!(scalar(&mut fresh, &source), count, "{label}");
+    }
+    drop((first, second, fresh));
+    assert_clean(&path);
+}
+
+#[test]
+fn constraints_created_and_dropped_elsewhere_are_enforced() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = create(&dir);
+    let mut admin = open(&path);
+    let mut app = open(&path);
+    app.execute("CREATE (:K {id: 1})")
+        .expect("before the constraint");
+
+    admin
+        .execute("CREATE CONSTRAINT k_id FOR (n:K) REQUIRE n.id IS UNIQUE")
+        .expect("constraint");
+    let err = app
+        .execute("CREATE (:K {id: 1})")
+        .expect_err("the constraint applies");
+    assert_eq!(err.code(), ErrorCode::Constraint, "{err}");
+
+    admin.execute("DROP CONSTRAINT k_id").expect("drop");
+    app.execute("CREATE (:K {id: 1})")
+        .expect("the constraint is gone");
+    assert_eq!(scalar(&mut app, "MATCH (n:K) RETURN count(n)"), "2");
+    drop((admin, app));
+    assert_clean(&path);
+}
+
+#[test]
+fn fulltext_index_created_elsewhere_is_queryable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = create(&dir);
+    let mut admin = open(&path);
+    let mut app = open(&path);
+    assert_eq!(scalar(&mut app, "MATCH (n) RETURN count(n)"), "1");
+
+    admin
+        .execute("CREATE FULLTEXT INDEX doc_body FOR (n:Doc) ON EACH [n.body]")
+        .expect("index");
+    admin
+        .execute("CREATE (:Doc {body: 'graph storage'}), (:Doc {body: 'other'})")
+        .expect("docs");
+
+    assert_eq!(
+        scalar(
+            &mut app,
+            "CALL db.index.fulltext.queryNodes('doc_body', 'graph') YIELD node \
+             RETURN count(node)"
+        ),
+        "1"
+    );
+    let plan = query(
+        &mut app,
+        "EXPLAIN CALL db.index.fulltext.queryNodes('doc_body', 'graph') YIELD node \
+         RETURN node",
+    );
+    assert!(!plan.is_empty());
+}
+
+#[test]
+fn an_explicit_transaction_starts_from_the_latest_commit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = create(&dir);
+    let mut first = open(&path);
+    let mut second = open(&path);
+    assert_eq!(scalar(&mut second, "MATCH (n) RETURN count(n)"), "1");
+    first.execute(INSERT_FOO).expect("insert");
+
+    second.begin().expect("begin");
+    assert_eq!(scalar(&mut second, "MATCH (n:Foo) RETURN count(n)"), "3000");
+    second.execute("CREATE (:Bar)").expect("write");
+    second.commit().expect("commit");
+
+    assert_eq!(scalar(&mut first, "MATCH (n) RETURN count(n)"), "3002");
+    drop((first, second));
+    assert_clean(&path);
+}
+
+/// Whether or not the other writer lands between two batches, the batched
+/// statement either finishes or stops with `Busy`, and the file stays clean
+/// with only whole batches committed.
+#[test]
+fn batched_transactions_stay_consistent_with_another_writer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = create(&dir);
+
+    let outcome = std::thread::scope(|scope| {
+        let interloper = scope.spawn(|| {
+            let mut conn = open(&path);
+            for _ in 0..50 {
+                conn.execute("CREATE (:Other)").expect("other writer");
+            }
+        });
+        let mut batched = open(&path);
+        let outcome = batched.execute(
+            "UNWIND range(1, 2000) AS i \
+             CALL { WITH i CREATE (:Batch {i: i}) } IN TRANSACTIONS OF 10 ROWS",
+        );
+        interloper.join().expect("interloper");
+        outcome
+    });
+
+    if let Err(err) = &outcome {
+        assert_eq!(err.code(), ErrorCode::Busy, "{err}");
+    }
+    let mut conn = open(&path);
+    let batches: u32 = scalar(&mut conn, "MATCH (n:Batch) RETURN count(n)")
+        .parse()
+        .expect("count");
+    assert_eq!(batches % 10, 0, "a partial batch was committed");
+    if outcome.is_ok() {
+        assert_eq!(batches, 2000);
+    }
+    assert_eq!(scalar(&mut conn, "MATCH (n:Other) RETURN count(n)"), "50");
+    drop(conn);
+    assert_clean(&path);
+}
