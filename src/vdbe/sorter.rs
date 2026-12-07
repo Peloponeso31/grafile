@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use super::{Reg, compare_keys};
+use super::{Reg, compare_distinct_keys, compare_keys};
 use crate::error::{Error, Result};
 use crate::record::{Value, decode_value, decode_varint, encode_value, encode_varint};
 use crate::vfs::{File, OpenMode, Vfs};
@@ -120,13 +120,30 @@ impl Sorter {
     }
 }
 
+/// How two rows' key columns order; see [`key_order`].
+type KeyOrder = fn(&[Reg], &[Reg], &[bool]) -> Ordering;
+
+/// The key order of a sort: deduplicating sorts break ties by numeric type
+/// so that rows equal under `==` end up adjacent, while plain sorts keep
+/// ties in input order.
+fn key_order(dedup: bool) -> KeyOrder {
+    if dedup {
+        compare_distinct_keys
+    } else {
+        compare_keys
+    }
+}
+
 /// Stable-sort a run by its key columns (one per `ascending` entry after
-/// `prefix`) and optionally drop rows whose keys equal the previous row's. `==` is structural and transitive, so deduplicating each run before
-/// the merge leaves the same rows as deduplicating the merged stream.
+/// `prefix`) and optionally drop rows whose keys equal the previous row's.
+/// `==` is structural and transitive, and the dedup order makes equal rows
+/// adjacent, so deduplicating each run before the merge leaves the same rows
+/// as deduplicating the merged stream.
 fn sort_run(rows: &mut Vec<Vec<Reg>>, prefix: usize, ascending: &[bool], dedup: bool) {
     use rayon::slice::ParallelSliceMut;
+    let order = key_order(dedup);
     // Stable and parallel; rayon sorts short slices sequentially itself.
-    rows.par_sort_by(|a, b| compare_keys(&a[prefix..], &b[prefix..], ascending));
+    rows.par_sort_by(|a, b| order(&a[prefix..], &b[prefix..], ascending));
     if dedup {
         let keys = prefix..prefix + ascending.len();
         rows.dedup_by(|a, b| a[keys.clone()] == b[keys.clone()]);
@@ -161,6 +178,7 @@ fn value_heap(value: &Value) -> usize {
         | Value::Bool(_)
         | Value::Int(_)
         | Value::Float(_)
+        | Value::Decimal(_)
         | Value::Node(_)
         | Value::Edge(_)
         | Value::Date(_)
@@ -424,12 +442,13 @@ struct Head {
     source: usize,
     prefix: usize,
     ascending: Arc<[bool]>,
+    key_order: KeyOrder,
 }
 
 impl Head {
     /// Ascending output order: by keys, then by run so ties keep input order.
     fn order(&self, other: &Self) -> Ordering {
-        compare_keys(
+        (self.key_order)(
             &self.row[self.prefix..],
             &other.row[other.prefix..],
             &self.ascending,
@@ -500,6 +519,7 @@ impl Merge {
                 source,
                 prefix: self.prefix,
                 ascending: Arc::clone(&self.ascending),
+                key_order: key_order(self.dedup),
             });
         }
         Ok(())
@@ -598,6 +618,7 @@ mod tests {
             any::<bool>().prop_map(Value::Bool),
             (-5i64..5).prop_map(Value::Int),
             (-5i64..5).prop_map(|value| Value::Float(value as f64)),
+            (-5i64..5).prop_map(|value| Value::Decimal(rust_decimal::Decimal::new(value * 10, 1))),
             "[a-c]{0,3}".prop_map(|text| Value::from(text.as_str())),
             (0u64..4).prop_map(Value::Node),
             (0u64..4).prop_map(Value::Edge),
@@ -641,6 +662,43 @@ mod tests {
             let actual = sort_all(&vfs, &rows, budget, 1, &ascending, dedup).expect("sort");
             prop_assert_eq!(actual, expected(&rows, 1, &ascending, dedup));
             prop_assert_eq!(spill_files(&vfs), 0);
+        }
+    }
+
+    /// Numbers of every type that order alike (`1`, `1.0`, `1.0m`,
+    /// `1.00m`), alone and in lists, so equal-ordering keys interleave.
+    fn numeric_key_strategy() -> impl Strategy<Value = Reg> {
+        let number = prop_oneof![
+            (-2i64..2).prop_map(Value::Int),
+            (-2i64..2).prop_map(|value| Value::Float(value as f64)),
+            (-2i64..2, 0u32..3).prop_map(|(value, scale)| {
+                Value::Decimal(rust_decimal::Decimal::new(value * 10i64.pow(scale), scale))
+            }),
+        ];
+        prop_oneof![
+            number.clone(),
+            prop::collection::vec(number, 0..3).prop_map(|items| Value::List(items.into())),
+        ]
+        .prop_map(Reg::Value)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn dedup_keeps_one_row_per_equal_key(
+            rows in prop::collection::vec(prop::collection::vec(numeric_key_strategy(), 4), 0..120),
+            budget in 0usize..2048,
+        ) {
+            let vfs = Arc::new(MemVfs::new());
+            let actual = sort_all(&vfs, &rows, budget, 1, &[true, false], true).expect("sort");
+            let key = |row: &[Reg]| row[1..3].to_vec();
+            for (index, row) in actual.iter().enumerate() {
+                prop_assert!(actual[..index].iter().all(|kept| key(kept) != key(row)));
+            }
+            for row in &rows {
+                prop_assert!(actual.iter().any(|kept| key(kept) == key(row)));
+            }
         }
     }
 

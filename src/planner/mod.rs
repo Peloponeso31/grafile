@@ -3054,7 +3054,7 @@ fn static_kind_with(
         Expr::Literal(value) => Some(match value {
             Value::Null => Kind::Null,
             Value::Bool(_) => Kind::Boolean,
-            Value::Int(_) | Value::Float(_) => Kind::Number,
+            Value::Int(_) | Value::Float(_) | Value::Decimal(_) => Kind::Number,
             Value::Text(_) => Kind::Text,
             Value::Bytes(_) => Kind::List,
             Value::List(_) => Kind::List,
@@ -3180,8 +3180,8 @@ fn static_function_kind(
         | "percentilecont" | "percentiledisc" | "tointeger" | "tofloat" | "distance" | "abs"
         | "sign" | "ceil" | "floor" | "round" | "sqrt" | "exp" | "log" | "log10" | "sin"
         | "cos" | "tan" | "cot" | "asin" | "acos" | "atan" | "atan2" | "degrees" | "radians"
-        | "haversin" | "pi" | "e" | "rand" | "tointegerornull" | "tofloatornull"
-        | "char_length" | "character_length" => Kind::Number,
+        | "haversin" | "pi" | "e" | "rand" | "tointegerornull" | "tofloatornull" | "todecimal"
+        | "todecimalornull" | "char_length" | "character_length" => Kind::Number,
         "labels" | "keys" | "nodes" | "relationships" | "collect" | "range" | "tail"
         | "reverse" | "split" | "tostringlist" | "tointegerlist" | "tofloatlist"
         | "tobooleanlist" => Kind::List,
@@ -3757,6 +3757,7 @@ fn literal_text(value: &Value) -> String {
             let mut buffer = ryu::Buffer::new();
             buffer.format(*inner).to_owned()
         }
+        Value::Decimal(inner) => format!("{}m", crate::record::decimal_text(*inner)),
         Value::Text(inner) => format!("'{inner}'"),
         other => format!("{other:?}"),
     }

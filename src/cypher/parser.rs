@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+use rust_decimal::Decimal;
+
 use super::ast::*;
 use super::lexer::{Spanned, Token, lex, line_column};
 use crate::error::{Error, Result};
@@ -1405,6 +1407,13 @@ impl<'a> Parser<'a> {
                 self.advance();
                 parse_negative_decimal_integer(text)?
             }
+            Token::Decimal => {
+                self.advance();
+                let value = parse_decimal(text)?;
+                // Negative zero is normalized to positive zero.
+                Number::Decimal(if value.is_zero() { value } else { -value })
+            }
+            Token::DecimalExponent => return Err(decimal_exponent_error()),
             Token::HexInteger => {
                 self.advance();
                 parse_negative_radix_integer(text, 16, "0x")?
@@ -1415,10 +1424,7 @@ impl<'a> Parser<'a> {
             }
             _ => return Ok(None),
         };
-        Ok(Some(match value {
-            Number::Int(value) => Expr::Literal(Value::Int(value)),
-            Number::Float(value) => Expr::Literal(Value::Float(value)),
-        }))
+        Ok(Some(Expr::Literal(value.into())))
     }
 
     /// Parse a function-call argument list; the opening parenthesis has
@@ -1659,6 +1665,7 @@ impl<'a> Parser<'a> {
                 BaseType::Integer
             }
             "float" | "float64" => BaseType::Float,
+            "decimal" => BaseType::Decimal,
             "date" => BaseType::Date,
             "duration" => BaseType::Duration,
             "point" => BaseType::Point,
@@ -1734,10 +1741,7 @@ impl<'a> Parser<'a> {
         match spanned.token {
             Token::Integer => {
                 self.advance();
-                Ok(match parse_decimal_integer(text())? {
-                    Number::Int(value) => Expr::Literal(Value::Int(value)),
-                    Number::Float(value) => Expr::Literal(Value::Float(value)),
-                })
+                Ok(Expr::Literal(parse_decimal_integer(text())?.into()))
             }
             Token::HexInteger => {
                 self.advance();
@@ -1754,6 +1758,11 @@ impl<'a> Parser<'a> {
                 let value = parse_float(text())?;
                 Ok(Expr::Literal(Value::Float(value)))
             }
+            Token::Decimal => {
+                self.advance();
+                Ok(Expr::Literal(Value::Decimal(parse_decimal(text())?)))
+            }
+            Token::DecimalExponent => Err(decimal_exponent_error()),
             Token::StringSingle | Token::StringDouble => {
                 self.advance();
                 let value = unescape_string(&text()[1..text().len() - 1])?;
@@ -2066,6 +2075,34 @@ fn binary(op: BinaryOp, left: Expr, right: Expr) -> Expr {
 enum Number {
     Int(i64),
     Float(f64),
+    Decimal(Decimal),
+}
+
+impl From<Number> for Value {
+    fn from(number: Number) -> Self {
+        match number {
+            Number::Int(value) => Value::Int(value),
+            Number::Float(value) => Value::Float(value),
+            Number::Decimal(value) => Value::Decimal(value),
+        }
+    }
+}
+
+/// Parse a decimal literal (`12.50m`) exactly: values a decimal cannot
+/// hold without rounding are rejected (see [`crate::record::parse_decimal`]).
+fn parse_decimal(text: &str) -> Result<Decimal> {
+    // The lexer guarantees one trailing `m`/`M` after ASCII digits.
+    crate::record::parse_decimal(&text[..text.len() - 1]).ok_or_else(|| {
+        Error::syntax(format!(
+            "decimal literal `{text}` cannot be held exactly: a decimal has at most \
+             28 fractional digits and a magnitude of at most {}",
+            Decimal::MAX
+        ))
+    })
+}
+
+fn decimal_exponent_error() -> Error {
+    Error::syntax("exponent not allowed in decimal literal; write the digits out, as in 150m")
 }
 
 /// Parse a decimal integer literal, falling back to a float when the value

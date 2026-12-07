@@ -158,6 +158,13 @@ pub enum Token {
     /// Floating point literal.
     #[regex(r"([0-9]+\.[0-9]+|\.[0-9]+)([eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+")]
     Float,
+    /// Exact decimal literal (`12.50m`), a grafile extension.
+    #[regex(r"([0-9]+(\.[0-9]+)?|\.[0-9]+)[mM]")]
+    Decimal,
+    /// A float with an exponent and a decimal suffix (`1.5e2m`), lexed as one
+    /// token so the parser can reject it with a clear message.
+    #[regex(r"(([0-9]+\.[0-9]+|\.[0-9]+)[eE][+-]?[0-9]+|[0-9]+[eE][+-]?[0-9]+)[mM]")]
+    DecimalExponent,
     /// Hexadecimal integer literal.
     #[regex(r"0[xX][0-9a-fA-F]+")]
     HexInteger,
@@ -526,7 +533,9 @@ fn classify(token: Token, tokens: &[(usize, usize, Token)], index: usize) -> Tok
     match token {
         LineComment | BlockComment => TokenClass::Comment,
         StringSingle | StringDouble => TokenClass::String,
-        Integer | Float | HexInteger | OctalInteger => TokenClass::Number,
+        Integer | Float | Decimal | DecimalExponent | HexInteger | OctalInteger => {
+            TokenClass::Number
+        }
         Param => TokenClass::Parameter,
         Ident => {
             // `name(` is a function or aggregation call.
@@ -612,6 +621,20 @@ mod tests {
                 Token::Float,
                 Token::Float,
                 Token::Float
+            ]
+        );
+    }
+
+    #[test]
+    fn decimal_numbers() {
+        assert_eq!(
+            tokens("10m 12.50M .5m 1.5e2m 3e1M"),
+            vec![
+                Token::Decimal,
+                Token::Decimal,
+                Token::Decimal,
+                Token::DecimalExponent,
+                Token::DecimalExponent
             ]
         );
     }

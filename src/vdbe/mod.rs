@@ -13,13 +13,18 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use rust_decimal::{Decimal, MathematicalOps, RoundingStrategy};
+
 use crate::cypher::UnaryOp;
 use crate::engine::Database;
 use crate::error::{Error, ErrorCode, Result};
 use crate::matrix::Direction;
 use crate::planner::plan::AggFn;
 use crate::record::types::CypherType;
-use crate::record::{Value, value_equals};
+use crate::record::{
+    Value, decimal_text, decimal_to_f64, decimal_to_int, first_difference,
+    float_to_rounded_decimal, numeric_type_cmp, parse_decimal, value_equals,
+};
 use crate::temporal::between;
 use crate::temporal::civil::Date;
 use crate::temporal::construct::{self, Field, TruncateUnit};
@@ -885,6 +890,10 @@ pub mod func {
     pub const BTRIM: u8 = 86;
     /// `elementId(entity)`
     pub const ELEMENT_ID: u8 = 87;
+    /// `toDecimal(x)`
+    pub const TO_DECIMAL: u8 = 88;
+    /// `toDecimalOrNull(x)`
+    pub const TO_DECIMAL_OR_NULL: u8 = 89;
 
     /// Every scalar function by its canonical name. Lookups ignore ASCII
     /// case; aliases share a code, and the clock variants of the temporal
@@ -907,6 +916,8 @@ pub mod func {
         ("toStringOrNull", TO_STRING_OR_NULL),
         ("toIntegerOrNull", TO_INTEGER_OR_NULL),
         ("toFloatOrNull", TO_FLOAT_OR_NULL),
+        ("toDecimal", TO_DECIMAL),
+        ("toDecimalOrNull", TO_DECIMAL_OR_NULL),
         ("toBooleanOrNull", TO_BOOLEAN_OR_NULL),
         ("toStringList", TO_STRING_LIST),
         ("toIntegerList", TO_INTEGER_LIST),
@@ -1133,19 +1144,39 @@ fn trail_values(edges: &[u64], nodes: &[u64], reverse: bool) -> (Value, Value, u
 
 /// Compare rows by their leading sort keys, one direction per key.
 fn compare_keys(left: &[Reg], right: &[Reg], ascending: &[bool]) -> std::cmp::Ordering {
-    left.iter()
-        .zip(right)
-        .zip(ascending)
-        .map(|((left, right), ascending)| {
-            let ordering = left.cmp(right);
-            if *ascending {
-                ordering
-            } else {
-                ordering.reverse()
-            }
-        })
-        .find(|ordering| ordering.is_ne())
-        .unwrap_or(std::cmp::Ordering::Equal)
+    first_difference(
+        left.iter()
+            .zip(right)
+            .zip(ascending)
+            .map(|((left, right), ascending)| {
+                let ordering = left.cmp(right);
+                if *ascending {
+                    ordering
+                } else {
+                    ordering.reverse()
+                }
+            }),
+    )
+}
+
+/// [`compare_keys`] with ties broken by the numeric types the keys hold
+/// (see [`numeric_type_cmp`]), so that keys equal under `==` sort next to
+/// each other and `DISTINCT` can drop a row by comparing it with the last
+/// row kept. Plain [`compare_keys`] leaves `1`, `1.0`, `1` in input order,
+/// which would keep both `1`s.
+fn compare_distinct_keys(left: &[Reg], right: &[Reg], ascending: &[bool]) -> std::cmp::Ordering {
+    compare_keys(left, right, ascending).then_with(|| {
+        // Only the key columns: rows may carry more after them.
+        first_difference(
+            left.iter()
+                .zip(right)
+                .take(ascending.len())
+                .map(|(left, right)| match (left, right) {
+                    (Reg::Value(left), Reg::Value(right)) => numeric_type_cmp(left, right),
+                    _ => std::cmp::Ordering::Equal,
+                }),
+        )
+    })
 }
 
 /// The best `limit` rows of a sort seen so far, buffered up to `2 * limit`
@@ -1429,6 +1460,7 @@ impl<'a> Executor<'a> {
                     0 => match value {
                         Value::Int(value) => checked_int(value.checked_neg())?,
                         Value::Float(value) => Value::Float(-value),
+                        Value::Decimal(value) => Value::Decimal(-value),
                         Value::Duration(value) => Value::Duration(-value),
                         Value::Null => Value::Null,
                         other => {
@@ -1951,7 +1983,7 @@ impl<'a> Executor<'a> {
                 let limit = match self.reg_value(*limit)? {
                     Value::Null => None,
                     Value::Int(value) if value >= 0 => Some(value as usize),
-                    Value::Float(_) => {
+                    Value::Float(_) | Value::Decimal(_) => {
                         return Err(Error::syntax(format!(
                             "InvalidArgumentType: LIMIT expects an integer, got {}",
                             self.reg_value(*limit)?.type_name()
@@ -2490,7 +2522,7 @@ impl<'a> Executor<'a> {
         match self.reg_value(reg)? {
             Value::Null => Ok(0),
             Value::Int(value) if value >= 0 => Ok(value as usize),
-            Value::Float(_) => Err(Error::syntax(format!(
+            Value::Float(_) | Value::Decimal(_) => Err(Error::syntax(format!(
                 "InvalidArgumentType: SKIP expects an integer, got {}",
                 self.reg_value(reg)?.type_name()
             ))),
@@ -2827,12 +2859,15 @@ impl<'a> Executor<'a> {
                 .find(|value| !value.is_null())
                 .cloned()
                 .unwrap_or(Value::Null)),
-            func::TO_STRING | func::TO_INTEGER | func::TO_FLOAT | func::TO_BOOLEAN => {
-                convert(func, args.first().unwrap_or(&Value::Null))
-            }
+            func::TO_STRING
+            | func::TO_INTEGER
+            | func::TO_FLOAT
+            | func::TO_DECIMAL
+            | func::TO_BOOLEAN => convert(func, args.first().unwrap_or(&Value::Null)),
             func::TO_STRING_OR_NULL
             | func::TO_INTEGER_OR_NULL
             | func::TO_FLOAT_OR_NULL
+            | func::TO_DECIMAL_OR_NULL
             | func::TO_BOOLEAN_OR_NULL => Ok(convert_or_null(
                 strict_conversion(func),
                 args.first().unwrap_or(&Value::Null),
@@ -2863,7 +2898,7 @@ impl<'a> Executor<'a> {
             func::IS_NAN => match args.first() {
                 Some(Value::Null) | None => Ok(Value::Null),
                 Some(Value::Float(value)) => Ok(Value::Bool(value.is_nan())),
-                Some(Value::Int(_)) => Ok(Value::Bool(false)),
+                Some(Value::Int(_) | Value::Decimal(_)) => Ok(Value::Bool(false)),
                 Some(other) => Err(invalid_argument("isNaN", other)),
             },
             func::NULL_IF => match args {
@@ -2963,6 +2998,7 @@ impl<'a> Executor<'a> {
                 Some(Value::Null) | None => Ok(Value::Null),
                 Some(Value::Int(value)) => checked_int(value.checked_abs()),
                 Some(Value::Float(value)) => Ok(Value::Float(value.abs())),
+                Some(Value::Decimal(value)) => Ok(Value::Decimal(value.abs())),
                 Some(other) => Err(invalid_argument("abs", other)),
             },
             func::SIGN => match args.first() {
@@ -2977,10 +3013,23 @@ impl<'a> Executor<'a> {
                 } else {
                     0
                 })),
+                Some(Value::Decimal(value)) => Ok(Value::Int(if value.is_zero() {
+                    0
+                } else if value.is_sign_negative() {
+                    -1
+                } else {
+                    1
+                })),
                 Some(other) => Err(invalid_argument("sign", other)),
             },
-            func::CEIL => float_map(args, "ceil", f64::ceil),
-            func::FLOOR => float_map(args, "floor", f64::floor),
+            func::CEIL => match args.first() {
+                Some(Value::Decimal(value)) => Ok(Value::Decimal(value.ceil())),
+                _ => float_map(args, "ceil", f64::ceil),
+            },
+            func::FLOOR => match args.first() {
+                Some(Value::Decimal(value)) => Ok(Value::Decimal(value.floor())),
+                _ => float_map(args, "floor", f64::floor),
+            },
             func::ROUND => call_round(args),
             func::SQRT => float_map(args, "sqrt", f64::sqrt),
             func::EXP => float_map(args, "exp", f64::exp),
@@ -3174,7 +3223,7 @@ enum Accumulator {
     Count(i64),
     Sum(SumState),
     Avg {
-        sum: f64,
+        sum: SumState,
         count: i64,
     },
     Min(Option<Value>),
@@ -3201,10 +3250,61 @@ enum Accumulator {
     },
 }
 
+/// A running numeric total. Integers sum in `i128` so `avg` never
+/// overflows; `sum` checks the `i64` range after every step.
 enum SumState {
     Empty,
-    Int(i64),
+    Int(i128),
     Float(f64),
+    Decimal(Decimal),
+}
+
+impl SumState {
+    /// Add `value` to the total.
+    ///
+    /// # Returns
+    ///
+    /// Whether `value` was a number; other values are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `TypeError` when decimals and floats are mixed, and an
+    /// overflow error when a decimal total leaves the decimal range.
+    fn add(&mut self, value: &Value, name: &str) -> Result<bool> {
+        let checked = |total: Decimal, value: Decimal| {
+            total
+                .checked_add(value)
+                .map(Self::Decimal)
+                .ok_or_else(decimal_overflow)
+        };
+        // Every state holds `Copy` data, so matching on a borrow and building
+        // the next state by value is cheap.
+        let next = match (&*self, value) {
+            (Self::Empty, Value::Int(value)) => Self::Int(i128::from(*value)),
+            (Self::Empty, Value::Float(value)) => Self::Float(*value),
+            (Self::Empty, Value::Decimal(value)) => Self::Decimal(*value),
+            (Self::Int(total), Value::Int(value)) => Self::Int(total + i128::from(*value)),
+            (Self::Int(total), Value::Float(value)) => Self::Float(*total as f64 + value),
+            (Self::Int(total), Value::Decimal(value)) => {
+                let total =
+                    Decimal::try_from_i128_with_scale(*total, 0).map_err(|_| decimal_overflow())?;
+                checked(total, *value)?
+            }
+            (Self::Float(total), Value::Int(value)) => Self::Float(total + *value as f64),
+            (Self::Float(total), Value::Float(value)) => Self::Float(total + value),
+            (Self::Decimal(total), Value::Int(value)) => checked(*total, Decimal::from(*value))?,
+            (Self::Decimal(total), Value::Decimal(value)) => checked(*total, *value)?,
+            (Self::Float(_), Value::Decimal(_)) | (Self::Decimal(_), Value::Float(_)) => {
+                return Err(Error::type_error(format!(
+                    "{name}() cannot mix decimal and float values; \
+                     convert them with toDecimal() or toFloat()"
+                )));
+            }
+            (_, _) => return Ok(false),
+        };
+        *self = next;
+        Ok(true)
+    }
 }
 
 impl Accumulator {
@@ -3212,7 +3312,10 @@ impl Accumulator {
         match spec.func {
             AggFn::Count => Self::Count(0),
             AggFn::Sum => Self::Sum(SumState::Empty),
-            AggFn::Avg => Self::Avg { sum: 0.0, count: 0 },
+            AggFn::Avg => Self::Avg {
+                sum: SumState::Empty,
+                count: 0,
+            },
             AggFn::Min => Self::Min(None),
             AggFn::Max => Self::Max(None),
             AggFn::Collect => Self::Collect(Vec::new()),
@@ -3239,7 +3342,11 @@ impl Accumulator {
         match self {
             Self::PercentileCont { values, percentile } => {
                 *percentile = Some(percentile_argument(inputs.get(1))?);
-                if let Some(number) = inputs[0].to_value().as_number() {
+                let value = inputs[0].to_value();
+                if matches!(value, Value::Decimal(_)) {
+                    return Err(decimal_needs_float("percentileCont"));
+                }
+                if let Some(number) = value.as_number() {
                     values.push(number);
                 }
                 return Ok(());
@@ -3255,7 +3362,15 @@ impl Accumulator {
             Self::StDev {
                 count, mean, m2, ..
             } => {
-                if let Some(number) = inputs[0].to_value().as_number() {
+                let value = inputs[0].to_value();
+                if matches!(value, Value::Decimal(_)) {
+                    return Err(decimal_needs_float(if spec.func == AggFn::StDev {
+                        "stDev"
+                    } else {
+                        "stDevP"
+                    }));
+                }
+                if let Some(number) = value.as_number() {
                     // Welford's online algorithm keeps the running variance
                     // stable without buffering every value.
                     *count += 1;
@@ -3277,28 +3392,16 @@ impl Accumulator {
                     *count += 1;
                 }
             }
-            Self::Sum(state) => match value {
-                Value::Int(value) => {
-                    *state = match std::mem::replace(state, SumState::Empty) {
-                        SumState::Empty => SumState::Int(value),
-                        SumState::Int(previous) => {
-                            SumState::Int(previous.checked_add(value).ok_or_else(integer_overflow)?)
-                        }
-                        SumState::Float(previous) => SumState::Float(previous + value as f64),
-                    };
+            Self::Sum(state) => {
+                state.add(&value, "sum")?;
+                if let SumState::Int(total) = state
+                    && i64::try_from(*total).is_err()
+                {
+                    return Err(integer_overflow());
                 }
-                Value::Float(value) => {
-                    *state = match std::mem::replace(state, SumState::Empty) {
-                        SumState::Empty => SumState::Float(value),
-                        SumState::Int(previous) => SumState::Float(previous as f64 + value),
-                        SumState::Float(previous) => SumState::Float(previous + value),
-                    };
-                }
-                _ => {}
-            },
+            }
             Self::Avg { sum, count } => {
-                if let Some(number) = value.as_number() {
-                    *sum += number;
+                if sum.add(&value, "avg")? {
                     *count += 1;
                 }
             }
@@ -3329,16 +3432,21 @@ impl Accumulator {
             Self::Count(count) => Value::Int(count),
             Self::Sum(state) => match state {
                 SumState::Empty => Value::Int(0),
-                SumState::Int(value) => Value::Int(value),
+                // `step_value` keeps an integer total within `i64`.
+                SumState::Int(value) => Value::Int(value as i64),
                 SumState::Float(value) => Value::Float(value),
+                SumState::Decimal(value) => Value::Decimal(value),
             },
-            Self::Avg { sum, count } => {
-                if count == 0 {
-                    Value::Null
-                } else {
-                    Value::Float(sum / count as f64)
+            Self::Avg { sum, count } => match sum {
+                SumState::Empty => Value::Null,
+                SumState::Int(total) => Value::Float(total as f64 / count as f64),
+                SumState::Float(total) => Value::Float(total / count as f64),
+                // Dividing by a count of at least one cannot overflow; the
+                // quotient is normalized like `/`.
+                SumState::Decimal(total) => {
+                    Value::Decimal((total / Decimal::from(count)).normalize())
                 }
-            }
+            },
             Self::Min(value) | Self::Max(value) => value.unwrap_or(Value::Null),
             Self::Collect(items) => Value::List(items.into()),
             Self::PercentileCont {
@@ -3395,6 +3503,7 @@ fn percentile_argument(input: Option<&Reg>) -> Result<f64> {
     let number = match value {
         Value::Int(number) => number as f64,
         Value::Float(number) => number,
+        Value::Decimal(_) => return Err(decimal_needs_float("percentile")),
         other => return Err(invalid_argument("percentile", &other)),
     };
     if !(0.0..=1.0).contains(&number) {
@@ -3648,17 +3757,17 @@ fn binary_op(op: u8, a: &Value, b: &Value) -> Result<Value> {
         },
         code::ADD => match temporal_add(a, b)? {
             Some(value) => Ok(value),
-            None => numeric_or_concat(a, b, |x, y| x + y, i64::checked_add),
+            None => numeric_or_concat(a, b, NumericOps::ADD),
         },
         code::SUB => match temporal_sub(a, b)? {
             Some(value) => Ok(value),
-            None => numeric(a, b, |x, y| x - y, i64::checked_sub),
+            None => numeric(a, b, NumericOps::SUB),
         },
         code::MUL => match temporal_scale(a, b, false)? {
             Some(value) => Ok(value),
             None => match temporal_scale(b, a, false)? {
                 Some(value) => Ok(value),
-                None => numeric(a, b, |x, y| x * y, i64::checked_mul),
+                None => numeric(a, b, NumericOps::MUL),
             },
         },
         code::DIV => match temporal_scale(a, b, true)? {
@@ -3667,9 +3776,15 @@ fn binary_op(op: u8, a: &Value, b: &Value) -> Result<Value> {
                 (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
                 (Value::Int(_), Value::Int(0)) => Err(division_by_zero()),
                 (Value::Int(x), Value::Int(y)) => checked_int(x.checked_div(*y)),
-                _ => match (a.as_number(), b.as_number()) {
-                    (Some(x), Some(y)) => Ok(Value::Float(x / y)),
-                    _ => Err(type_error("division", a, b)),
+                _ => match decimal_operands("division", a, b)? {
+                    Some((_, y)) if y.is_zero() => Err(division_by_zero()),
+                    // Quotients carry no meaningful scale (`10m / 4` would
+                    // otherwise print `2.50`), so trailing zeros are dropped.
+                    Some((x, y)) => checked_decimal(x.checked_div(y).map(|q| q.normalize())),
+                    None => match (a.as_number(), b.as_number()) {
+                        (Some(x), Some(y)) => Ok(Value::Float(x / y)),
+                        _ => Err(type_error("division", a, b)),
+                    },
                 },
             },
         },
@@ -3679,13 +3794,24 @@ fn binary_op(op: u8, a: &Value, b: &Value) -> Result<Value> {
             // `i64::MIN % -1` is mathematically 0 but overflows in hardware,
             // so the wrapping form is the correct result here.
             (Value::Int(x), Value::Int(y)) => Ok(Value::Int(x.wrapping_rem(*y))),
-            _ => match (a.as_number(), b.as_number()) {
-                (Some(x), Some(y)) => Ok(Value::Float(x % y)),
-                _ => Err(type_error("modulo", a, b)),
+            _ => match decimal_operands("modulo", a, b)? {
+                Some((_, y)) if y.is_zero() => Err(division_by_zero()),
+                Some((x, y)) => checked_decimal(x.checked_rem(y)),
+                None => match (a.as_number(), b.as_number()) {
+                    (Some(x), Some(y)) => Ok(Value::Float(x % y)),
+                    _ => Err(type_error("modulo", a, b)),
+                },
             },
         },
         code::POW => match (a, b) {
             (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+            (Value::Decimal(base), Value::Int(exponent)) => decimal_power(*base, *exponent),
+            (Value::Decimal(_), _) | (_, Value::Decimal(_)) => Err(Error::type_error(format!(
+                "a decimal can only be raised to an integer power, not {} ^ {}; \
+                 convert with toFloat() for a float power",
+                a.type_name(),
+                b.type_name()
+            ))),
             _ => match (a.as_number(), b.as_number()) {
                 (Some(x), Some(y)) => Ok(Value::Float(x.powf(y))),
                 _ => Err(type_error("exponentiation", a, b)),
@@ -3718,6 +3844,95 @@ fn division_by_zero() -> Error {
     Error::new(ErrorCode::Range, "ArithmeticError: / by zero")
 }
 
+fn decimal_overflow() -> Error {
+    Error::new(ErrorCode::Range, "ArithmeticError: decimal overflow")
+}
+
+/// A decimal result, or an overflow error when the checked operation
+/// produced `None`.
+fn checked_decimal(result: Option<Decimal>) -> Result<Value> {
+    result.map(Value::Decimal).ok_or_else(decimal_overflow)
+}
+
+/// The operands of a decimal operation: both sides as decimals when one is
+/// a decimal and the other a decimal or an integer, `None` when neither is
+/// a decimal.
+///
+/// # Errors
+///
+/// Returns a `TypeError` when a decimal meets a float: decimals never turn
+/// into floats implicitly, so the caller must convert one side.
+fn decimal_operands(operation: &str, a: &Value, b: &Value) -> Result<Option<(Decimal, Decimal)>> {
+    match (a, b) {
+        (Value::Decimal(x), Value::Decimal(y)) => Ok(Some((*x, *y))),
+        (Value::Decimal(x), Value::Int(y)) => Ok(Some((*x, Decimal::from(*y)))),
+        (Value::Int(x), Value::Decimal(y)) => Ok(Some((Decimal::from(*x), *y))),
+        (Value::Decimal(_), Value::Float(_)) | (Value::Float(_), Value::Decimal(_)) => {
+            Err(Error::type_error(format!(
+                "cannot mix decimal and float in {operation}; \
+                 convert one side with toDecimal() or toFloat()"
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `base ^ exponent` for a decimal base and an integer exponent. A positive
+/// power is a product, exact while it fits and with its scale kept as `*`
+/// keeps it; a negative power is a quotient, normalized like `/`.
+///
+/// # Errors
+///
+/// Returns a division-by-zero error for zero to a negative power, and an
+/// overflow error when the result exceeds the decimal range.
+fn decimal_power(base: Decimal, exponent: i64) -> Result<Value> {
+    let magnitude = exponent.unsigned_abs();
+    if exponent >= 0 {
+        return checked_decimal(base.checked_powu(magnitude));
+    }
+    if base.is_zero() {
+        return Err(division_by_zero());
+    }
+    let power = if base.abs() >= Decimal::ONE {
+        // An overflowing `base ^ |exponent|` exceeds `Decimal::MAX`, so its
+        // reciprocal is below half of `1e-28` and rounds to zero.
+        base.checked_powu(magnitude)
+            .map_or(Decimal::ZERO, |power| Decimal::ONE / power)
+    } else {
+        // A small base loses digits when raised first, so its reciprocal
+        // (greater than one) is raised instead.
+        (Decimal::ONE / base)
+            .checked_powu(magnitude)
+            .ok_or_else(decimal_overflow)?
+    };
+    Ok(Value::Decimal(power.normalize()))
+}
+
+/// One arithmetic operator for each numeric representation.
+struct NumericOps {
+    float: fn(f64, f64) -> f64,
+    int: fn(i64, i64) -> Option<i64>,
+    decimal: fn(Decimal, Decimal) -> Option<Decimal>,
+}
+
+impl NumericOps {
+    const ADD: Self = Self {
+        float: |x, y| x + y,
+        int: i64::checked_add,
+        decimal: Decimal::checked_add,
+    };
+    const SUB: Self = Self {
+        float: |x, y| x - y,
+        int: i64::checked_sub,
+        decimal: Decimal::checked_sub,
+    };
+    const MUL: Self = Self {
+        float: |x, y| x * y,
+        int: i64::checked_mul,
+        decimal: Decimal::checked_mul,
+    };
+}
+
 fn bool_value(value: Option<bool>) -> Value {
     match value {
         Some(value) => Value::Bool(value),
@@ -3725,28 +3940,21 @@ fn bool_value(value: Option<bool>) -> Value {
     }
 }
 
-fn numeric(
-    a: &Value,
-    b: &Value,
-    float_op: impl Fn(f64, f64) -> f64,
-    int_op: impl Fn(i64, i64) -> Option<i64>,
-) -> Result<Value> {
+fn numeric(a: &Value, b: &Value, ops: NumericOps) -> Result<Value> {
     match (a, b) {
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-        (Value::Int(x), Value::Int(y)) => checked_int(int_op(*x, *y)),
-        _ => match (a.as_number(), b.as_number()) {
-            (Some(x), Some(y)) => Ok(Value::Float(float_op(x, y))),
-            _ => Err(type_error("arithmetic", a, b)),
+        (Value::Int(x), Value::Int(y)) => checked_int((ops.int)(*x, *y)),
+        _ => match decimal_operands("arithmetic", a, b)? {
+            Some((x, y)) => checked_decimal((ops.decimal)(x, y)),
+            None => match (a.as_number(), b.as_number()) {
+                (Some(x), Some(y)) => Ok(Value::Float((ops.float)(x, y))),
+                _ => Err(type_error("arithmetic", a, b)),
+            },
         },
     }
 }
 
-fn numeric_or_concat(
-    a: &Value,
-    b: &Value,
-    float_op: impl Fn(f64, f64) -> f64,
-    int_op: impl Fn(i64, i64) -> Option<i64>,
-) -> Result<Value> {
+fn numeric_or_concat(a: &Value, b: &Value, ops: NumericOps) -> Result<Value> {
     // A string concatenates any scalar on either side, coercing the scalar
     // through its text form. Lists keep their append/prepend semantics.
     match (a, b) {
@@ -3784,7 +3992,7 @@ fn numeric_or_concat(
         }
         _ => {}
     }
-    numeric(a, b, float_op, int_op)
+    numeric(a, b, ops)
 }
 
 /// Neo4j's (Java's) text form of a float: plain decimal for magnitudes in
@@ -3822,6 +4030,7 @@ fn scalar_text(value: &Value) -> Option<Cow<'_, str>> {
         Value::Int(value) => Some(Cow::Owned(value.to_string())),
         Value::Bool(value) => Some(Cow::Owned(value.to_string())),
         Value::Float(value) => Some(Cow::Owned(float_text(*value))),
+        Value::Decimal(value) => Some(Cow::Owned(decimal_text(*value))),
         Value::Text(value) => Some(Cow::Borrowed(value)),
         Value::Date(_)
         | Value::LocalTime(_)
@@ -3879,12 +4088,14 @@ fn value_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
         | (Value::Float(_), Value::Float(_))
         | (Value::Int(_), Value::Float(_))
         | (Value::Float(_), Value::Int(_)) => {
-            if matches!(a, Value::Float(value) if value.is_nan())
-                || matches!(b, Value::Float(value) if value.is_nan())
-            {
+            if is_nan(a) || is_nan(b) {
                 return None;
             }
             Some(a.as_number()?.total_cmp(&b.as_number()?))
+        }
+        (Value::Decimal(_), Value::Int(_) | Value::Float(_) | Value::Decimal(_))
+        | (Value::Int(_) | Value::Float(_), Value::Decimal(_)) => {
+            (!is_nan(a) && !is_nan(b)).then(|| a.cmp(b))
         }
         (Value::Text(x), Value::Text(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
         (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
@@ -3900,6 +4111,10 @@ fn value_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     }
 }
 
+fn is_nan(value: &Value) -> bool {
+    matches!(value, Value::Float(value) if value.is_nan())
+}
+
 fn compare_value(op: u8, a: &Value, b: &Value) -> Result<Value> {
     use binary_code as code;
     let ordering = match (a, b) {
@@ -3909,15 +4124,22 @@ fn compare_value(op: u8, a: &Value, b: &Value) -> Result<Value> {
         | (Value::Int(_), Value::Float(_))
         | (Value::Float(_), Value::Int(_)) => {
             // NaN is incomparable: every ordering comparison is false.
-            if matches!(a, Value::Float(value) if value.is_nan())
-                || matches!(b, Value::Float(value) if value.is_nan())
-            {
+            if is_nan(a) || is_nan(b) {
                 return Ok(Value::Bool(false));
             }
             let (Some(x), Some(y)) = (a.as_number(), b.as_number()) else {
                 return Ok(Value::Null);
             };
             x.total_cmp(&y)
+        }
+        // `Value`'s order compares decimals exactly with integers and through
+        // the shortest decimal text of a float.
+        (Value::Decimal(_), Value::Int(_) | Value::Float(_) | Value::Decimal(_))
+        | (Value::Int(_) | Value::Float(_), Value::Decimal(_)) => {
+            if is_nan(a) || is_nan(b) {
+                return Ok(Value::Bool(false));
+            }
+            a.cmp(b)
         }
         (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
@@ -4428,6 +4650,12 @@ fn call_point(args: &[Value]) -> Result<Value> {
             None => return Err(Error::type_error("point() requires a map")),
         }
     };
+    if entries
+        .iter()
+        .any(|(_, value)| matches!(value, Value::Decimal(_)))
+    {
+        return Err(decimal_needs_float("point"));
+    }
     let number = |key: &str| -> Option<f64> {
         entries
             .iter()
@@ -4856,8 +5084,17 @@ fn number_argument(name: &str, value: &Value) -> Result<f64> {
     match value {
         Value::Int(number) => Ok(*number as f64),
         Value::Float(number) => Ok(*number),
+        Value::Decimal(_) => Err(decimal_needs_float(name)),
         other => Err(invalid_argument(name, other)),
     }
+}
+
+/// Decimals never become floats implicitly, so float-valued functions
+/// reject them.
+fn decimal_needs_float(name: &str) -> Error {
+    Error::type_error(format!(
+        "{name}() works on floats, not decimals; convert with toFloat()"
+    ))
 }
 
 /// `round(value [, precision [, mode]])`: rounds half away from zero by
@@ -4866,9 +5103,8 @@ fn call_round(args: &[Value]) -> Result<Value> {
     if args.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
-    let value = match args.first() {
-        Some(value) => number_argument("round", value)?,
-        None => return Ok(Value::Null),
+    let Some(value) = args.first() else {
+        return Ok(Value::Null);
     };
     let precision = match args.get(1) {
         Some(Value::Int(precision)) => i32::try_from(*precision)
@@ -4877,28 +5113,25 @@ fn call_round(args: &[Value]) -> Result<Value> {
         None => 0,
     };
     let mode = match args.get(2) {
-        Some(Value::Text(mode)) => mode.to_ascii_uppercase(),
+        Some(Value::Text(mode)) => RoundMode::parse(mode)?,
         Some(other) => return Err(invalid_argument("round", other)),
-        None => String::from("HALF_UP"),
+        None => RoundMode::HalfUp,
     };
+    if let Value::Decimal(decimal) = value {
+        return round_decimal(*decimal, precision, mode);
+    }
+    let value = number_argument("round", value)?;
     let scale = 10f64.powi(precision);
     let scaled = value * scale;
-    let is_tie = scaled.fract().abs() == 0.5;
-    let rounded = match mode.as_str() {
-        "HALF_UP" => scaled.round(),
-        "HALF_DOWN" if is_tie => scaled.trunc(),
-        "HALF_DOWN" => scaled.round(),
-        "HALF_EVEN" => scaled.round_ties_even(),
-        "UP" => scaled.abs().ceil().copysign(scaled),
-        "DOWN" => scaled.trunc(),
-        "CEILING" => scaled.ceil(),
-        "FLOOR" => scaled.floor(),
-        other => {
-            return Err(Error::new(
-                ErrorCode::Range,
-                format!("round() does not know the rounding mode `{other}`"),
-            ));
-        }
+    let rounded = match mode {
+        RoundMode::HalfUp => scaled.round(),
+        RoundMode::HalfDown if scaled.fract().abs() == 0.5 => scaled.trunc(),
+        RoundMode::HalfDown => scaled.round(),
+        RoundMode::HalfEven => scaled.round_ties_even(),
+        RoundMode::Up => scaled.abs().ceil().copysign(scaled),
+        RoundMode::Down => scaled.trunc(),
+        RoundMode::Ceiling => scaled.ceil(),
+        RoundMode::Floor => scaled.floor(),
     };
     // Dividing by an exact power of ten keeps `round(1.25, 1)` at `1.3`
     // rather than the `1.3000000000000003` a multiply by 0.1 would give.
@@ -4907,6 +5140,111 @@ fn call_round(args: &[Value]) -> Result<Value> {
     } else {
         rounded / scale
     }))
+}
+
+/// A rounding mode of `round()`, by Neo4j's names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoundMode {
+    HalfUp,
+    HalfDown,
+    HalfEven,
+    Up,
+    Down,
+    Ceiling,
+    Floor,
+}
+
+impl RoundMode {
+    const NAMES: [(&'static str, Self); 7] = [
+        ("HALF_UP", Self::HalfUp),
+        ("HALF_DOWN", Self::HalfDown),
+        ("HALF_EVEN", Self::HalfEven),
+        ("UP", Self::Up),
+        ("DOWN", Self::Down),
+        ("CEILING", Self::Ceiling),
+        ("FLOOR", Self::Floor),
+    ];
+
+    /// The mode called `name`, ignoring ASCII case.
+    fn parse(name: &str) -> Result<Self> {
+        Self::NAMES
+            .iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+            .map(|(_, mode)| *mode)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Range,
+                    format!("round() does not know the rounding mode `{name}`"),
+                )
+            })
+    }
+
+    fn strategy(self) -> RoundingStrategy {
+        match self {
+            Self::HalfUp => RoundingStrategy::MidpointAwayFromZero,
+            Self::HalfDown => RoundingStrategy::MidpointTowardZero,
+            Self::HalfEven => RoundingStrategy::MidpointNearestEven,
+            Self::Up => RoundingStrategy::AwayFromZero,
+            Self::Down => RoundingStrategy::ToZero,
+            Self::Ceiling => RoundingStrategy::ToPositiveInfinity,
+            Self::Floor => RoundingStrategy::ToNegativeInfinity,
+        }
+    }
+}
+
+/// `round()` on a decimal, exactly. A negative `precision` rounds to tens,
+/// hundreds and so on.
+///
+/// # Errors
+///
+/// Returns an overflow error when the rounded value exceeds the decimal
+/// range.
+fn round_decimal(value: Decimal, precision: i32, mode: RoundMode) -> Result<Value> {
+    // `unsigned_abs` gives the digit count as a `u32`, which is what the
+    // rounding and power functions take.
+    let digits = precision.unsigned_abs();
+    if precision >= 0 {
+        return Ok(Value::Decimal(
+            value.round_dp_with_strategy(digits, mode.strategy()),
+        ));
+    }
+    let Some(factor) = Decimal::TEN.checked_powu(u64::from(digits)) else {
+        return round_past_range(value, digits, mode);
+    };
+    let rounded = (value / factor).round_dp_with_strategy(0, mode.strategy());
+    checked_decimal(rounded.checked_mul(factor))
+}
+
+/// Round `value` to a multiple of `10^digits` when that power exceeds the
+/// decimal range (`digits >= 29`). Every decimal is below `10^29`, so the
+/// result is zero or `±10^digits`, and the latter overflows.
+fn round_past_range(value: Decimal, digits: u32, mode: RoundMode) -> Result<Value> {
+    // Half of `10^29` is the only midpoint a decimal can reach.
+    let half = (digits == 29).then(|| Decimal::from_i128_with_scale(5 * 10i128.pow(28), 0));
+    let reaches_half = |inclusive: bool| {
+        half.is_some_and(|half| {
+            if inclusive {
+                value.abs() >= half
+            } else {
+                value.abs() > half
+            }
+        })
+    };
+    let away_from_zero = !value.is_zero()
+        && match mode {
+            RoundMode::Down => false,
+            RoundMode::Up => true,
+            RoundMode::Ceiling => value.is_sign_positive(),
+            RoundMode::Floor => value.is_sign_negative(),
+            RoundMode::HalfUp => reaches_half(true),
+            // A tie goes toward zero, and zero is the even multiple.
+            RoundMode::HalfDown | RoundMode::HalfEven => reaches_half(false),
+        };
+    if away_from_zero {
+        Err(decimal_overflow())
+    } else {
+        Ok(Value::Decimal(Decimal::ZERO))
+    }
 }
 
 /// Apply a float transformation: null propagates and integers are widened.
@@ -4987,6 +5325,7 @@ fn strict_conversion(code: u8) -> u8 {
         func::TO_STRING_OR_NULL | func::TO_STRING_LIST => func::TO_STRING,
         func::TO_INTEGER_OR_NULL | func::TO_INTEGER_LIST => func::TO_INTEGER,
         func::TO_FLOAT_OR_NULL | func::TO_FLOAT_LIST => func::TO_FLOAT,
+        func::TO_DECIMAL_OR_NULL => func::TO_DECIMAL,
         _ => func::TO_BOOLEAN,
     }
 }
@@ -5000,8 +5339,8 @@ fn conversion_name(code: u8) -> &'static str {
     }
 }
 
-/// `toString`, `toInteger`, `toFloat` or `toBoolean`: values without a
-/// conversion are a `TypeError`, unparsable strings null.
+/// `toString`, `toInteger`, `toFloat`, `toDecimal` or `toBoolean`: values
+/// without a conversion are a `TypeError`, unparsable strings null.
 fn convert(code: u8, value: &Value) -> Result<Value> {
     match (code, value) {
         (_, Value::Null) => Ok(Value::Null),
@@ -5014,6 +5353,9 @@ fn convert(code: u8, value: &Value) -> Result<Value> {
         (func::TO_INTEGER, Value::Float(value)) => Ok(truncate_to_int(*value)
             .map(Value::Int)
             .unwrap_or(Value::Null)),
+        (func::TO_INTEGER, Value::Decimal(value)) => Ok(decimal_to_int(value.trunc())
+            .map(Value::Int)
+            .unwrap_or(Value::Null)),
         (func::TO_INTEGER, Value::Bool(value)) => Ok(Value::Int(i64::from(*value))),
         (func::TO_INTEGER, Value::Text(text)) => {
             Ok(text_to_integer(text).map(Value::Int).unwrap_or(Value::Null))
@@ -5021,12 +5363,22 @@ fn convert(code: u8, value: &Value) -> Result<Value> {
         (func::TO_INTEGER, other) => Err(invalid_argument("toInteger", other)),
         (func::TO_FLOAT, Value::Int(value)) => Ok(Value::Float(*value as f64)),
         (func::TO_FLOAT, Value::Float(value)) => Ok(Value::Float(*value)),
+        (func::TO_FLOAT, Value::Decimal(value)) => Ok(Value::Float(decimal_to_f64(*value))),
         (func::TO_FLOAT, Value::Text(text)) => Ok(text
             .trim()
             .parse::<f64>()
             .map(Value::Float)
             .unwrap_or(Value::Null)),
         (func::TO_FLOAT, other) => Err(invalid_argument("toFloat", other)),
+        (func::TO_DECIMAL, Value::Decimal(value)) => Ok(Value::Decimal(*value)),
+        (func::TO_DECIMAL, Value::Int(value)) => Ok(Value::Decimal(Decimal::from(*value))),
+        (func::TO_DECIMAL, Value::Float(value)) => Ok(float_to_rounded_decimal(*value)
+            .map(Value::Decimal)
+            .unwrap_or(Value::Null)),
+        (func::TO_DECIMAL, Value::Text(text)) => Ok(parse_decimal(text.trim())
+            .map(Value::Decimal)
+            .unwrap_or(Value::Null)),
+        (func::TO_DECIMAL, other) => Err(invalid_argument("toDecimal", other)),
         (_, Value::Bool(value)) => Ok(Value::Bool(*value)),
         (_, Value::Text(text)) => Ok(match text.to_ascii_lowercase().as_str() {
             "true" => Value::Bool(true),
@@ -5093,6 +5445,7 @@ pub fn format_value(value: &Value) -> String {
             let mut buffer = ryu::Buffer::new();
             buffer.format(*value).to_owned()
         }
+        Value::Decimal(value) => decimal_text(*value),
         Value::Text(value) => value.to_string(),
         Value::Bytes(value) => format!("<{} bytes>", value.len()),
         Value::List(items) => {
@@ -5196,6 +5549,71 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn round_mode_names_ignore_case() {
+        assert_eq!(
+            RoundMode::parse("half_even").expect("mode"),
+            RoundMode::HalfEven
+        );
+        assert_eq!(RoundMode::parse("Floor").expect("mode"), RoundMode::Floor);
+        assert!(RoundMode::parse("UNNECESSARY").is_err());
+    }
+
+    #[test]
+    fn rounding_past_the_range_is_zero_or_overflow() {
+        let one = Decimal::ONE;
+        let half = Decimal::from_i128_with_scale(5 * 10i128.pow(28), 0);
+        let zero =
+            |result: Result<Value>| matches!(result, Ok(Value::Decimal(value)) if value.is_zero());
+        assert!(zero(round_past_range(one, 29, RoundMode::HalfUp)));
+        assert!(zero(round_past_range(one, 40, RoundMode::Down)));
+        assert!(zero(round_past_range(-one, 40, RoundMode::Ceiling)));
+        assert!(zero(round_past_range(Decimal::ZERO, 40, RoundMode::Up)));
+        assert!(zero(round_past_range(half, 29, RoundMode::HalfEven)));
+        assert!(zero(round_past_range(half, 30, RoundMode::HalfUp)));
+        assert!(round_past_range(half, 29, RoundMode::HalfUp).is_err());
+        assert!(round_past_range(one, 40, RoundMode::Up).is_err());
+        assert!(round_past_range(-one, 40, RoundMode::Floor).is_err());
+        assert!(round_past_range(one, 29, RoundMode::Ceiling).is_err());
+    }
+
+    #[test]
+    fn decimal_powers() {
+        let text = |result: Result<Value>| match result {
+            Ok(Value::Decimal(value)) => value.to_string(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(text(decimal_power(Decimal::new(15, 1), 2)), "2.25");
+        assert_eq!(text(decimal_power(Decimal::TWO, -2)), "0.25");
+        assert_eq!(text(decimal_power(Decimal::new(5, 1), -2)), "4");
+        assert_eq!(text(decimal_power(Decimal::TEN, -40)), "0");
+        assert!(decimal_power(Decimal::ZERO, -1).is_err());
+        assert!(decimal_power(Decimal::new(1, 1), -29).is_err());
+        assert!(decimal_power(Decimal::TWO, 97).is_err());
+    }
+
+    #[test]
+    fn distinct_keys_group_equal_rows() {
+        let reg = |value: Value| Reg::Value(value);
+        let int = [reg(Value::Int(1))];
+        let float = [reg(Value::Float(1.0))];
+        let decimal = [reg(Value::Decimal(Decimal::ONE))];
+        assert!(compare_keys(&int, &float, &[true]).is_eq());
+        assert!(compare_distinct_keys(&int, &float, &[true]).is_lt());
+        assert!(compare_distinct_keys(&decimal, &float, &[false]).is_gt());
+        assert!(compare_distinct_keys(&decimal, &decimal, &[true]).is_eq());
+        // Columns past the keys are payload and never break ties.
+        let with_payload = |payload: Value| [reg(Value::Int(1)), reg(payload)];
+        assert!(
+            compare_distinct_keys(
+                &with_payload(Value::Int(2)),
+                &with_payload(Value::Float(2.0)),
+                &[true]
+            )
+            .is_eq()
+        );
+    }
     use crate::vfs::mem::MemVfs;
 
     fn test_db() -> Database {
