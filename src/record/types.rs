@@ -19,6 +19,8 @@ pub enum BaseType {
     Integer,
     /// `FLOAT`
     Float,
+    /// `DECIMAL` (a grafile extension)
+    Decimal,
     /// `DATE`
     Date,
     /// `LOCAL TIME`
@@ -79,6 +81,7 @@ impl CypherType {
             Value::Bool(_) => BaseType::Boolean,
             Value::Int(_) => BaseType::Integer,
             Value::Float(_) => BaseType::Float,
+            Value::Decimal(_) => BaseType::Decimal,
             // Byte arrays have no Cypher type of their own.
             Value::Text(_) | Value::Bytes(_) => BaseType::String,
             Value::List(items) if is_path_shaped(items) => BaseType::Path,
@@ -142,6 +145,7 @@ impl BaseType {
             Self::String => "STRING",
             Self::Integer => "INTEGER",
             Self::Float => "FLOAT",
+            Self::Decimal => "DECIMAL",
             Self::Date => "DATE",
             Self::LocalTime => "LOCAL TIME",
             Self::ZonedTime => "ZONED TIME",

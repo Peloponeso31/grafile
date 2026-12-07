@@ -196,7 +196,7 @@ fn index_survives_reopen() {
     let vfs = Arc::new(MemVfs::from_store(store));
     let mut conn =
         Connection::open_with_vfs(vfs, Path::new("ft.db"), OpenMode::ReadWrite).expect("open");
-    assert_eq!(conn.database().header().format_minor, 4);
+    assert!(conn.database().header().format_minor >= 4);
     let rows = query(
         &mut conn,
         "CALL db.index.fulltext.queryNodes('post_text', 'word7 OR word8') YIELD node \

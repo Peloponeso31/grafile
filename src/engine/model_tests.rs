@@ -8,11 +8,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use proptest::prelude::*;
+use rust_decimal::Decimal;
 
 use super::Database;
 use crate::error::Result;
 use crate::matrix::Direction;
-use crate::record::Value;
+use crate::record::{Value, decimal_to_int};
 use crate::vfs::OpenMode;
 use crate::vfs::mem::{FaultConfig, MemVfs, new_store};
 
@@ -20,6 +21,28 @@ const LABELS: u32 = 3;
 const TYPES: u32 = 3;
 /// Property values are drawn from a small range so index seeks hit.
 const VALUES: i64 = 4;
+/// Numeric types a property value is stored as; equal values of every type
+/// must be found by the same index seek.
+const REPRESENTATIONS: u8 = 3;
+
+/// `value` stored as an integer, a float or a decimal with a trailing zero.
+fn number(value: i64, representation: u8) -> Value {
+    match representation {
+        0 => Value::Int(value),
+        1 => Value::Float(value as f64),
+        _ => Value::Decimal(Decimal::new(value * 10, 1)),
+    }
+}
+
+/// The integer a stored numeric property equals.
+fn integer_of(value: &Value) -> Option<i64> {
+    match value {
+        Value::Int(value) => Some(*value),
+        Value::Float(value) => Some(*value as i64),
+        Value::Decimal(value) => decimal_to_int(*value),
+        _ => None,
+    }
+}
 
 /// First ids biased toward incidence (256) and label/type (65536) bands.
 const START_IDS: [u64; 6] = [1, 254, 511, 65_534, 131_070, 16_777_214];
@@ -73,6 +96,7 @@ enum Op {
     SetValue {
         node: usize,
         value: i64,
+        representation: u8,
     },
     RemoveValue {
         node: usize,
@@ -91,7 +115,9 @@ fn op_strategy() -> impl Strategy<Value = Op> {
             .prop_map(|(node, detach)| Op::DeleteNode { node, detach }),
         1 => (any::<usize>(), label.clone()).prop_map(|(node, label)| Op::AddLabel { node, label }),
         1 => (any::<usize>(), label).prop_map(|(node, label)| Op::RemoveLabel { node, label }),
-        2 => (any::<usize>(), 0..VALUES).prop_map(|(node, value)| Op::SetValue { node, value }),
+        2 => (any::<usize>(), 0..VALUES, 0..REPRESENTATIONS).prop_map(
+            |(node, value, representation)| Op::SetValue { node, value, representation }
+        ),
         1 => any::<usize>().prop_map(|node| Op::RemoveValue { node }),
     ]
 }
@@ -208,9 +234,13 @@ fn apply(db: &mut Database, schema: Schema, model: &mut Model, op: &Op) -> Resul
                 model.nodes.get_mut(&id).expect("live").labels.remove(label);
             }
         }
-        Op::SetValue { node, value } => {
+        Op::SetValue {
+            node,
+            value,
+            representation,
+        } => {
             if let Some(id) = pick(&model.nodes, *node) {
-                db.set_node_property(id, schema.key, Value::Int(*value))?;
+                db.set_node_property(id, schema.key, number(*value, *representation))?;
                 model.nodes.get_mut(&id).expect("live").value = Some(*value);
             }
         }
@@ -258,7 +288,7 @@ fn verify(db: &mut Database, schema: Schema, model: &Model) {
         let record = db.get_node(*id).expect("get").expect("live node");
         let labels: Vec<u32> = node.labels.iter().copied().collect();
         assert_eq!(record.labels, labels, "labels of node {id}");
-        assert_eq!(record.get(schema.key), node.value.map(Value::Int).as_ref());
+        assert_eq!(record.get(schema.key).and_then(integer_of), node.value);
     }
     for label in 1..=LABELS {
         let expected: Vec<u64> = model
@@ -315,10 +345,11 @@ fn verify(db: &mut Database, schema: Schema, model: &Model) {
             .filter(|(_, node)| node.labels.contains(&1) && node.value == Some(value))
             .map(|(id, _)| *id)
             .collect();
-        let actual = db
-            .index_lookup(schema.index, &Value::Int(value))
-            .expect("seek");
-        assert_eq!(actual, expected, "index seek for {value}");
+        for representation in 0..REPRESENTATIONS {
+            let probe = number(value, representation);
+            let actual = db.index_lookup(schema.index, &probe).expect("seek");
+            assert_eq!(actual, expected, "index seek for {probe:?}");
+        }
     }
     let report = db.check_integrity().expect("check");
     assert!(report.is_clean(), "{report}");
@@ -401,10 +432,7 @@ fn snapshot(db: &mut Database, schema: Schema) -> Model {
     let mut model = Model::default();
     for id in db.all_node_ids().expect("nodes") {
         let record = db.get_node(id).expect("get").expect("listed node");
-        let value = match record.get(schema.key) {
-            Some(Value::Int(value)) => Some(*value),
-            _ => None,
-        };
+        let value = record.get(schema.key).and_then(integer_of);
         let labels = record.labels.iter().copied().collect();
         model.nodes.insert(id, ModelNode { labels, value });
     }
@@ -455,6 +483,7 @@ fn sweep(boundary: u64) {
     ops.extend((0..4).map(|index| Op::SetValue {
         node: index * 2,
         value: index as i64 % VALUES,
+        representation: index as u8 % REPRESENTATIONS,
     }));
     for op in &ops {
         db.write(|db| apply(db, schema, &mut model, op))
@@ -549,6 +578,7 @@ fn deep_trees_with_holes_stay_consistent() {
             let op = Op::SetValue {
                 node: index,
                 value: (index % 4) as i64,
+                representation: (index % 3) as u8,
             };
             apply(db, schema, &mut model, &op)?;
         }

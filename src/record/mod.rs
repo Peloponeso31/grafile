@@ -12,6 +12,9 @@
 
 use std::sync::Arc;
 
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+
 use crate::error::{Error, Result};
 use crate::temporal::civil::Date;
 use crate::temporal::datetime::{DateTime, LocalDateTime, LocalTime, Time};
@@ -34,6 +37,8 @@ pub enum Value {
     Int(i64),
     /// 64-bit floating point.
     Float(f64),
+    /// Exact fixed-point number (96-bit mantissa, scale 0..=28).
+    Decimal(Decimal),
     /// UTF-8 text.
     Text(Arc<str>),
     /// Raw bytes.
@@ -70,6 +75,7 @@ impl Value {
             Self::Bool(_) => "boolean",
             Self::Int(_) => "integer",
             Self::Float(_) => "float",
+            Self::Decimal(_) => "decimal",
             Self::Text(_) => "string",
             Self::Bytes(_) => "bytes",
             Self::List(_) => "list",
@@ -135,6 +141,7 @@ impl PartialEq for Value {
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::Float(a), Self::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
+            (Self::Decimal(a), Self::Decimal(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
             (Self::Bytes(a), Self::Bytes(b)) => a == b,
             (Self::List(a), Self::List(b)) => a == b,
@@ -176,6 +183,11 @@ impl Ord for Value {
             (Self::Float(a), Self::Float(b)) => float_cmp(*a, *b),
             (Self::Int(a), Self::Float(b)) => float_cmp(*a as f64, *b),
             (Self::Float(a), Self::Int(b)) => float_cmp(*a, *b as f64),
+            (Self::Decimal(a), Self::Decimal(b)) => a.cmp(b),
+            (Self::Int(a), Self::Decimal(b)) => Decimal::from(*a).cmp(b),
+            (Self::Decimal(a), Self::Int(b)) => a.cmp(&Decimal::from(*b)),
+            (Self::Float(a), Self::Decimal(b)) => float_decimal_cmp(*a, *b),
+            (Self::Decimal(a), Self::Float(b)) => float_decimal_cmp(*b, *a).reverse(),
             (Self::Text(a), Self::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
             (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b),
             (Self::List(a), Self::List(b)) => compare_lists(a, b),
@@ -192,6 +204,200 @@ impl Ord for Value {
             _ => rank(self).cmp(&rank(other)),
         }
     }
+}
+
+/// Text formatted into a fixed stack buffer, so number conversions do not
+/// allocate. Formatting fails once the text outgrows the buffer, which no
+/// decimal's text and no float text that a decimal can equal ever does.
+struct StackText {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl StackText {
+    /// The `Display` text of `value`, or `None` when it exceeds the buffer.
+    fn of(value: impl std::fmt::Display) -> Option<Self> {
+        let mut text = Self {
+            bytes: [0; 64],
+            len: 0,
+        };
+        std::fmt::write(&mut text, format_args!("{value}")).ok()?;
+        Some(text)
+    }
+
+    fn as_str(&self) -> &str {
+        // Only `write_str` fills the buffer, and it copies whole `&str`s.
+        std::str::from_utf8(&self.bytes[..self.len]).expect("formatted text is UTF-8")
+    }
+}
+
+impl std::fmt::Write for StackText {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let end = self.len + text.len();
+        self.bytes
+            .get_mut(self.len..end)
+            .ok_or(std::fmt::Error)?
+            .copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// The nearest `f64` to a decimal, correctly rounded. Every decimal is
+/// within the `f64` range, so the conversion never fails.
+pub fn decimal_to_f64(value: Decimal) -> f64 {
+    // `Decimal::to_f64` adds the integer and fraction parts as floats and is
+    // off by one unit in the last place for many values; Rust's float parser
+    // rounds the exact text correctly.
+    StackText::of(value)
+        .expect("a decimal's text fits the buffer")
+        .as_str()
+        .parse()
+        .expect("a decimal's text is a valid float")
+}
+
+/// A decimal's canonical text, scale kept (`12.50`). Zero never prints a
+/// sign, since `-0.00m` equals `0.00m`.
+pub fn decimal_text(value: Decimal) -> String {
+    if value.is_zero() {
+        value.abs().to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// Parse plain decimal text (`-12.50`, `+3`, `.5`, `5.`) exactly, keeping
+/// its scale where a decimal can hold it.
+///
+/// # Returns
+///
+/// `None` for text that is not plain digits with an optional sign and
+/// point (exponents and digit separators included), and for values a
+/// decimal cannot hold exactly: more than 28 fractional digits that are not
+/// trailing zeros, or a magnitude above [`Decimal::MAX`]. Trailing
+/// fractional zeros past what the decimal has room for are dropped, since
+/// they change no value (`1.50…0` with 30 places keeps 28 of them).
+pub fn parse_decimal(text: &str) -> Option<Decimal> {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !digits(whole) || !digits(fraction) {
+        return None;
+    }
+    if let Ok(value) = Decimal::from_str_exact(text) {
+        return Some(value);
+    }
+    let zeros = fraction.len() - fraction.trim_end_matches('0').len();
+    if zeros == 0 {
+        return None;
+    }
+    let mut value = if whole.is_empty() && zeros == fraction.len() {
+        // `.000…`: nothing is left but the point once the zeros go.
+        Decimal::ZERO
+    } else {
+        Decimal::from_str_exact(&text[..text.len() - zeros]).ok()?
+    };
+    // Raising the scale never rounds; `rescale` stops at the largest scale
+    // the 96-bit mantissa can hold.
+    value.rescale(fraction.len().min(28) as u32);
+    Some(value)
+}
+
+/// The decimal a float equals under Cypher equality: the float's shortest
+/// round-trip text read exactly, so `0.1` equals `0.1m`.
+///
+/// # Returns
+///
+/// `None` for NaN and infinities, and for floats whose shortest text needs
+/// more than 28 fractional digits or exceeds [`Decimal::MAX`]; no decimal
+/// equals those.
+pub fn float_to_decimal(value: f64) -> Option<Decimal> {
+    if !value.is_finite() {
+        return None;
+    }
+    // `Display` for `f64` prints the shortest text that round-trips, never
+    // in exponent form; text longer than the buffer has too many digits.
+    Decimal::from_str_exact(StackText::of(value)?.as_str()).ok()
+}
+
+/// The decimal nearest a float, for `toDecimal()`: the float's shortest
+/// text, rounded half away from zero at 28 fractional digits when it has
+/// more (only floats nearer zero than about `1e-11` do).
+///
+/// # Returns
+///
+/// `None` for NaN, infinities and magnitudes beyond [`Decimal::MAX`].
+pub fn float_to_rounded_decimal(value: f64) -> Option<Decimal> {
+    if !value.is_finite() {
+        return None;
+    }
+    match StackText::of(value) {
+        // `from_str` (unlike `from_str_exact`) rounds digits past the 28th.
+        // Float text has no trailing fractional zeros, so normalizing only
+        // drops those rounding left behind (`4e-29` gives `0`, not
+        // `0.0000000000000000000000000000`).
+        Some(text) => text
+            .as_str()
+            .parse::<Decimal>()
+            .ok()
+            .map(|value| value.normalize()),
+        // Text past the buffer below one has over 60 fractional digits, so
+        // the float rounds to zero.
+        None => (value.abs() < 1.0).then_some(Decimal::ZERO),
+    }
+}
+
+/// The float that equals a decimal under Cypher equality (the inverse of
+/// [`float_to_decimal`]), if one exists.
+pub fn decimal_to_float(value: Decimal) -> Option<f64> {
+    let float = decimal_to_f64(value);
+    (float_to_decimal(float) == Some(value)).then_some(float)
+}
+
+/// The integer equal to a decimal, when it is integral and in range.
+pub fn decimal_to_int(value: Decimal) -> Option<i64> {
+    if value.fract().is_zero() {
+        value.to_i64()
+    } else {
+        None
+    }
+}
+
+/// Order a float against a decimal by the float's shortest text, the value
+/// [`float_to_decimal`] gives it. That mapping is monotonic, so the order
+/// agrees with float order and with equality, and stays transitive.
+fn float_decimal_cmp(float: f64, decimal: Decimal) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if float.is_nan() {
+        // NaN sorts above every number, as in `float_cmp`.
+        return Ordering::Greater;
+    }
+    if let Some(exact) = float_to_decimal(float) {
+        return exact.cmp(&decimal);
+    }
+    let sign = if float > 0.0 {
+        Ordering::Greater
+    } else {
+        Ordering::Less
+    };
+    if float.abs() >= 1.0 {
+        // Infinite, or beyond `Decimal::MAX`: past every decimal.
+        return sign;
+    }
+    // The float needs more than 28 fractional digits, so it equals no
+    // decimal. Its text cut after 28 digits is an exact decimal `t` with the
+    // float strictly between `t` and `t ± 1e-28` (away from zero). Decimals
+    // sit on that same 28-digit grid, so `t` orders the two unless it equals
+    // `decimal`, and then the float lies just past it, away from zero.
+    let truncated = StackText::of(float)
+        .and_then(|text| {
+            let point = text.as_str().find('.')?;
+            Decimal::from_str_exact(text.as_str().get(..point + 1 + 28)?).ok()
+        })
+        // Text past the buffer has over 60 fractional digits: within `1e-28`
+        // of zero.
+        .unwrap_or(Decimal::ZERO);
+    truncated.cmp(&decimal).then(sign)
 }
 
 fn float_cmp(a: f64, b: f64) -> std::cmp::Ordering {
@@ -213,6 +419,43 @@ fn float_cmp(a: f64, b: f64) -> std::cmp::Ordering {
     }
 }
 
+/// Order values that [`Value`]'s `Ord` finds equal by the numeric types
+/// they hold, position by position through lists and maps (integers, then
+/// floats, then decimals). `==` keeps those types apart, so as a tie-breaker
+/// this puts values that are `==` next to each other; on its own it means
+/// nothing.
+pub fn numeric_type_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    fn numeric_rank(value: &Value) -> Option<u8> {
+        match value {
+            Value::Int(_) => Some(0),
+            Value::Float(_) => Some(1),
+            Value::Decimal(_) => Some(2),
+            _ => None,
+        }
+    }
+    match (a, b) {
+        (Value::List(a), Value::List(b)) => {
+            first_difference(a.iter().zip(b.iter()).map(|(a, b)| numeric_type_cmp(a, b)))
+        }
+        (Value::Map(a), Value::Map(b)) => first_difference(
+            a.iter()
+                .zip(b.iter())
+                .map(|((_, a), (_, b))| numeric_type_cmp(a, b)),
+        ),
+        _ => numeric_rank(a).cmp(&numeric_rank(b)),
+    }
+}
+
+/// The first unequal ordering, or `Equal` when every one is equal: the
+/// lexicographic combination of element comparisons.
+pub fn first_difference(
+    mut orderings: impl Iterator<Item = std::cmp::Ordering>,
+) -> std::cmp::Ordering {
+    orderings
+        .find(|ordering| ordering.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
 /// Cross-type orderability, matching Neo4j: maps first, then nodes,
 /// relationships, lists, strings, booleans, numbers, with null last
 /// (`ORDER BY` places nulls last ascending). Paths are lists internally, so
@@ -226,7 +469,7 @@ fn rank(value: &Value) -> u8 {
         Value::Bytes(_) => 5,
         Value::Text(_) => 6,
         Value::Bool(_) => 7,
-        Value::Int(_) | Value::Float(_) => 8,
+        Value::Int(_) | Value::Float(_) | Value::Decimal(_) => 8,
         Value::Date(_) => 9,
         Value::LocalTime(_) => 10,
         Value::Time(_) => 11,
@@ -276,6 +519,13 @@ pub fn value_equals(a: &Value, b: &Value) -> Option<bool> {
         (Value::Float(x), Value::Float(y)) => Some(x == y),
         (Value::Int(x), Value::Float(y)) => Some(*x as f64 == *y),
         (Value::Float(x), Value::Int(y)) => Some(*x == *y as f64),
+        (Value::Decimal(x), Value::Decimal(y)) => Some(x == y),
+        (Value::Int(x), Value::Decimal(y)) | (Value::Decimal(y), Value::Int(x)) => {
+            Some(Decimal::from(*x) == *y)
+        }
+        (Value::Float(x), Value::Decimal(y)) | (Value::Decimal(y), Value::Float(x)) => {
+            Some(float_to_decimal(*x) == Some(*y))
+        }
         (Value::Bool(x), Value::Bool(y)) => Some(x == y),
         (Value::Text(x), Value::Text(y)) => Some(x == y),
         (Value::Bytes(x), Value::Bytes(y)) => Some(x == y),
@@ -359,6 +609,12 @@ impl From<f64> for Value {
     }
 }
 
+impl From<Decimal> for Value {
+    fn from(value: Decimal) -> Self {
+        Self::Decimal(value)
+    }
+}
+
 impl From<bool> for Value {
     fn from(value: bool) -> Self {
         Self::Bool(value)
@@ -410,6 +666,39 @@ pub fn decode_varint(input: &[u8], pos: &mut usize) -> Result<u64> {
     }
 }
 
+/// Encode an unsigned 128-bit LEB128 varint (decimal mantissas).
+fn encode_varint_u128(out: &mut Vec<u8>, mut value: u128) {
+    loop {
+        let byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// Decode an unsigned 128-bit LEB128 varint, advancing `pos`.
+fn decode_varint_u128(input: &[u8], pos: &mut usize) -> Result<u128> {
+    let mut value = 0u128;
+    let mut shift = 0u32;
+    loop {
+        let byte = *input
+            .get(*pos)
+            .ok_or_else(|| Error::corrupt("varint runs past end of record"))?;
+        *pos += 1;
+        if shift >= 128 || (shift == 126 && byte > 3) {
+            return Err(Error::corrupt("varint overflows 128 bits"));
+        }
+        value |= u128::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+    }
+}
+
 /// Zigzag-encode a signed integer for compact varint storage.
 pub const fn zigzag_encode(value: i64) -> u64 {
     ((value << 1) ^ (value >> 63)) as u64
@@ -437,6 +726,7 @@ mod tag {
     pub const DATETIME: u8 = 12;
     pub const DURATION: u8 = 13;
     pub const POINT: u8 = 14;
+    pub const DECIMAL: u8 = 15;
 }
 
 /// Encode a value into a record buffer.
@@ -452,6 +742,13 @@ pub fn encode_value(out: &mut Vec<u8>, value: &Value) {
         Value::Float(value) => {
             out.push(tag::FLOAT);
             out.extend_from_slice(&value.to_bits().to_be_bytes());
+        }
+        Value::Decimal(value) => {
+            out.push(tag::DECIMAL);
+            let mantissa = value.mantissa();
+            encode_varint_u128(out, ((mantissa << 1) ^ (mantissa >> 127)) as u128);
+            // The scale is at most 28, so it always fits in one byte.
+            out.push(value.scale() as u8);
         }
         Value::Text(value) => {
             out.push(tag::TEXT);
@@ -542,6 +839,14 @@ pub fn decode_value(input: &[u8], pos: &mut usize) -> Result<Value> {
             let bytes = take(input, pos, 8)?;
             let bits = u64::from_be_bytes(bytes.try_into().expect("slice length"));
             Ok(Value::Float(f64::from_bits(bits)))
+        }
+        tag::DECIMAL => {
+            let raw = decode_varint_u128(input, pos)?;
+            let mantissa = ((raw >> 1) as i128) ^ -((raw & 1) as i128);
+            let scale = take(input, pos, 1)?[0];
+            Decimal::try_from_i128_with_scale(mantissa, u32::from(scale))
+                .map(Value::Decimal)
+                .map_err(|_| Error::corrupt("invalid decimal in record"))
         }
         tag::TEXT => {
             let len = decode_varint(input, pos)? as usize;
@@ -837,6 +1142,7 @@ mod index_tag {
     pub const DATETIME: u8 = 12;
     pub const DURATION: u8 = 13;
     pub const POINT: u8 = 14;
+    pub const DECIMAL: u8 = 15;
 }
 
 /// Encode a value so that byte order equals value order.
@@ -844,19 +1150,28 @@ mod index_tag {
 /// Text and byte strings escape `0x00` as `0x00 0xFF` and terminate with
 /// `0x00 0x01`, which keeps prefix-free ordering for composite keys.
 pub fn encode_index_key(out: &mut Vec<u8>, value: &Value) {
+    encode_index_key_with(out, value, &mut encode_number_key);
+}
+
+/// Encode a value as [`encode_index_key`] does, except that every number in
+/// it, at any depth of lists, is handed to `number` to encode in its place.
+/// Unique-index checks use this to try each numeric type an equal number
+/// may be stored as.
+///
+/// # Arguments
+///
+/// * `out` - The key being built; `number` appends to it
+/// * `value` - The value to encode
+/// * `number` - Called with `out` and each number, in key order
+pub fn encode_index_key_with<F>(out: &mut Vec<u8>, value: &Value, number: &mut F)
+where
+    F: FnMut(&mut Vec<u8>, &Value),
+{
     match value {
         Value::Null => out.push(index_tag::NULL),
         Value::Bool(false) => out.push(index_tag::FALSE),
         Value::Bool(true) => out.push(index_tag::TRUE),
-        Value::Int(value) => {
-            out.push(index_tag::INT);
-            let flipped = (*value as u64) ^ (1u64 << 63);
-            out.extend_from_slice(&flipped.to_be_bytes());
-        }
-        Value::Float(value) => {
-            out.push(index_tag::FLOAT);
-            encode_ordered_float(out, *value);
-        }
+        Value::Int(_) | Value::Float(_) | Value::Decimal(_) => number(out, value),
         Value::Text(value) => {
             out.push(index_tag::TEXT);
             encode_escaped(out, value.as_bytes());
@@ -868,7 +1183,7 @@ pub fn encode_index_key(out: &mut Vec<u8>, value: &Value) {
         Value::List(values) => {
             out.push(index_tag::LIST);
             for item in values.iter() {
-                encode_index_key(out, item);
+                encode_index_key_with(out, item, number);
             }
             out.extend_from_slice(&[0x00, 0x01]);
         }
@@ -925,6 +1240,26 @@ pub fn encode_index_key(out: &mut Vec<u8>, value: &Value) {
     }
 }
 
+/// The index key of a number; other values encode nothing.
+fn encode_number_key(out: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Int(value) => {
+            out.push(index_tag::INT);
+            let flipped = (*value as u64) ^ (1u64 << 63);
+            out.extend_from_slice(&flipped.to_be_bytes());
+        }
+        Value::Float(value) => {
+            out.push(index_tag::FLOAT);
+            encode_ordered_float(out, *value);
+        }
+        Value::Decimal(value) => {
+            out.push(index_tag::DECIMAL);
+            encode_ordered_decimal(out, *value);
+        }
+        _ => debug_assert!(false, "encode_number_key takes numbers only"),
+    }
+}
+
 /// A half-open range `[start, end)` of encoded index keys; `None` is unbounded.
 pub type KeyRange = (Vec<u8>, Option<Vec<u8>>);
 
@@ -942,9 +1277,10 @@ pub type KeyRange = (Vec<u8>, Option<Vec<u8>>);
 ///
 /// # Returns
 ///
-/// The ranges to scan, empty when nothing can be equal (null, NaN, or a
-/// value that cannot be stored as a property)
-pub fn equality_key_ranges(value: &Value) -> smallvec::SmallVec<[KeyRange; 2]> {
+/// The ranges to scan, disjoint and in ascending key order; empty when
+/// nothing can be equal (null, NaN, or a value that cannot be stored as a
+/// property)
+pub fn equality_key_ranges(value: &Value) -> smallvec::SmallVec<[KeyRange; 4]> {
     let mut ranges = smallvec::SmallVec::new();
     match value {
         Value::Null | Value::Map(_) | Value::Node(_) | Value::Edge(_) => {}
@@ -955,6 +1291,7 @@ pub fn equality_key_ranges(value: &Value) -> smallvec::SmallVec<[KeyRange; 2]> {
             if *int == 0 {
                 ranges.push(exact_key_range(&Value::Float(-0.0)));
             }
+            ranges.push(exact_key_range(&Value::Decimal(Decimal::from(*int))));
         }
         Value::Float(float) => {
             ranges.push(exact_key_range(value));
@@ -965,6 +1302,21 @@ pub fn equality_key_ranges(value: &Value) -> smallvec::SmallVec<[KeyRange; 2]> {
                 let (start, _) = exact_key_range(&Value::Int(first));
                 let (_, end) = exact_key_range(&Value::Int(last));
                 ranges.push((start, end));
+            }
+            if let Some(decimal) = float_to_decimal(*float) {
+                ranges.push(exact_key_range(&Value::Decimal(decimal)));
+            }
+        }
+        Value::Decimal(decimal) => {
+            ranges.push(exact_key_range(value));
+            if let Some(int) = decimal_to_int(*decimal) {
+                ranges.push(exact_key_range(&Value::Int(int)));
+            }
+            if let Some(float) = decimal_to_float(*decimal) {
+                ranges.push(exact_key_range(&Value::Float(float)));
+                if float == 0.0 {
+                    ranges.push(exact_key_range(&Value::Float(-0.0)));
+                }
             }
         }
         Value::List(items) if items.iter().any(contains_number) => {
@@ -982,6 +1334,7 @@ pub fn equality_key_ranges(value: &Value) -> smallvec::SmallVec<[KeyRange; 2]> {
         | Value::Duration(_)
         | Value::Point(_) => ranges.push(exact_key_range(value)),
     }
+    ranges.sort_unstable_by(|a: &KeyRange, b: &KeyRange| a.0.cmp(&b.0));
     ranges
 }
 
@@ -1026,7 +1379,7 @@ fn ints_equal_to(value: f64) -> Option<(i64, i64)> {
 /// Whether a value is a number or a list that contains one at any depth.
 fn contains_number(value: &Value) -> bool {
     match value {
-        Value::Int(_) | Value::Float(_) => true,
+        Value::Int(_) | Value::Float(_) | Value::Decimal(_) => true,
         Value::List(items) => items.iter().any(contains_number),
         _ => false,
     }
@@ -1036,6 +1389,19 @@ fn contains_number(value: &Value) -> bool {
 fn encode_ordered_i128(out: &mut Vec<u8>, value: i128) {
     let flipped = (value as u128) ^ (1u128 << 127);
     out.extend_from_slice(&flipped.to_be_bytes());
+}
+
+/// Encode a decimal as its floor (order-preserving `i128`) followed by its
+/// fraction in units of `10^-28` (big-endian `u128`, always non-negative).
+/// Equal decimals encode identically whatever their scale.
+fn encode_ordered_decimal(out: &mut Vec<u8>, value: Decimal) {
+    let floor = value.floor();
+    let fraction = value - floor;
+    let integer = floor.mantissa() / 10i128.pow(floor.scale());
+    let units =
+        fraction.mantissa().unsigned_abs() * 10u128.pow(Decimal::MAX_SCALE - fraction.scale());
+    encode_ordered_i128(out, integer);
+    out.extend_from_slice(&units.to_be_bytes());
 }
 
 /// Encode a float with the usual sign-flipping trick; NaN sorts last.
@@ -1094,7 +1460,260 @@ mod tests {
         assert!(equality_key_ranges(&Value::Float(f64::NAN)).is_empty());
         assert!(equality_key_ranges(&Value::Node(1)).is_empty());
         assert_eq!(equality_key_ranges(&Value::from("x")).len(), 1);
-        assert_eq!(equality_key_ranges(&Value::Int(0)).len(), 3);
+        assert_eq!(equality_key_ranges(&Value::Int(0)).len(), 4);
+    }
+
+    #[test]
+    fn decimal_keeps_value_size() {
+        assert_eq!(size_of::<Value>(), 40);
+    }
+
+    fn decimal(text: &str) -> Decimal {
+        Decimal::from_str_exact(text).expect("decimal literal")
+    }
+
+    #[test]
+    fn decimal_keys_ignore_scale() {
+        let mut one = Vec::new();
+        let mut one_point_zero_zero = Vec::new();
+        encode_index_key(&mut one, &Value::Decimal(decimal("1")));
+        encode_index_key(&mut one_point_zero_zero, &Value::Decimal(decimal("1.00")));
+        assert_eq!(one, one_point_zero_zero);
+    }
+
+    #[test]
+    fn decimal_record_keeps_scale() {
+        let value = Value::Decimal(decimal("-12.50"));
+        let mut buf = Vec::new();
+        encode_value(&mut buf, &value);
+        let decoded = decode_value(&buf, &mut 0).expect("decode");
+        assert_eq!(format!("{decoded:?}"), format!("{value:?}"));
+    }
+
+    #[test]
+    fn decimal_record_rejects_bad_scale() {
+        let buf = [tag::DECIMAL, 2, 29];
+        assert!(decode_value(&buf, &mut 0).is_err());
+    }
+
+    #[test]
+    fn floats_equal_their_shortest_decimal() {
+        assert_eq!(float_to_decimal(0.1), Some(decimal("0.1")));
+        assert_eq!(float_to_decimal(f64::NAN), None);
+        assert_eq!(float_to_decimal(1e-30), None);
+        assert_eq!(float_to_decimal(1e30), None);
+        assert_eq!(decimal_to_float(decimal("0.10")), Some(0.1));
+        // No float's shortest text is 0.1000000000000000001.
+        assert_eq!(decimal_to_float(decimal("0.1000000000000000001")), None);
+        assert_eq!(decimal_to_int(decimal("7.000")), Some(7));
+        assert_eq!(decimal_to_int(decimal("7.5")), None);
+        let point_one = Value::Decimal(decimal("0.1"));
+        assert_eq!(value_equals(&Value::Float(0.1), &point_one), Some(true));
+        assert_eq!(
+            value_equals(&Value::Int(1), &Value::Decimal(decimal("1.0"))),
+            Some(true)
+        );
+        assert_eq!(
+            value_equals(&Value::Float(0.1 + 0.2), &Value::Decimal(decimal("0.3"))),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn decimal_ranges_reach_every_equal_number() {
+        // 1.0m equals Int 1 and Float 1.0; 0m also equals -0.0.
+        assert_eq!(
+            equality_key_ranges(&Value::Decimal(decimal("1.0"))).len(),
+            3
+        );
+        assert_eq!(equality_key_ranges(&Value::Decimal(decimal("0"))).len(), 4);
+        assert_eq!(
+            equality_key_ranges(&Value::Decimal(decimal("0.5"))).len(),
+            2
+        );
+        assert_eq!(equality_key_ranges(&Value::Float(0.5)).len(), 2);
+    }
+
+    #[test]
+    fn decimal_text_drops_negative_zero_sign() {
+        assert_eq!(decimal_text(-decimal("0.00")), "0.00");
+        assert_eq!(decimal_text(decimal("-1.50")), "-1.50");
+    }
+
+    #[test]
+    fn parse_decimal_keeps_what_fits() {
+        assert_eq!(
+            parse_decimal("-12.50").map(|d| d.to_string()),
+            Some("-12.50".into())
+        );
+        assert_eq!(parse_decimal("+.5"), Some(decimal("0.5")));
+        assert_eq!(parse_decimal("5."), Some(decimal("5")));
+        let padded = parse_decimal("1.500000000000000000000000000000").expect("fits");
+        assert_eq!(padded.scale(), 28);
+        assert_eq!(padded, decimal("1.5"));
+        let wide = parse_decimal("792281625142643375935439503.3500").expect("fits");
+        assert_eq!(wide.to_string(), "792281625142643375935439503.35");
+        assert_eq!(
+            parse_decimal(".0000000000000000000000000000000").map(|d| d.scale()),
+            Some(28)
+        );
+        for rejected in [
+            "",
+            ".",
+            "+",
+            "-.",
+            "1e3",
+            "1_000",
+            " 1",
+            "1.2.3",
+            "--1",
+            "0x10",
+            "0.00000000000000000000000000001",
+            "79228162514264337593543950336",
+        ] {
+            assert_eq!(parse_decimal(rejected), None, "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn rounded_decimals_of_tiny_floats() {
+        assert_eq!(float_to_rounded_decimal(0.1), Some(decimal("0.1")));
+        assert_eq!(
+            float_to_rounded_decimal(4e-29).map(|d| d.to_string()),
+            Some("0".into())
+        );
+        assert_eq!(
+            float_to_rounded_decimal(5e-29),
+            Some(decimal("0.0000000000000000000000000001"))
+        );
+        assert_eq!(
+            float_to_rounded_decimal(-5e-29),
+            Some(-decimal("0.0000000000000000000000000001"))
+        );
+        // `5e-324` prints 326 characters, past the stack buffer.
+        assert_eq!(float_to_rounded_decimal(5e-324), Some(Decimal::ZERO));
+        assert_eq!(float_to_rounded_decimal(1e29), None);
+        assert_eq!(float_to_rounded_decimal(f64::NAN), None);
+        assert_eq!(float_to_rounded_decimal(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn stack_text_fails_past_its_buffer() {
+        assert_eq!(
+            StackText::of("x".repeat(64)).map(|t| t.as_str().len()),
+            Some(64)
+        );
+        assert!(StackText::of("x".repeat(65)).is_none());
+        assert_eq!(StackText::of(1.5).expect("fits").as_str(), "1.5");
+    }
+
+    #[test]
+    fn numeric_types_break_order_ties() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let one = [
+            Value::Int(1),
+            Value::Float(1.0),
+            Value::Decimal(decimal("1.0")),
+        ];
+        assert_eq!(numeric_type_cmp(&one[0], &one[1]), Less);
+        assert_eq!(numeric_type_cmp(&one[2], &one[1]), Greater);
+        assert_eq!(
+            numeric_type_cmp(&one[2], &Value::Decimal(decimal("1.00"))),
+            Equal
+        );
+        let list = |items: &[Value]| Value::List(Arc::from(items.to_vec()));
+        assert_eq!(
+            numeric_type_cmp(
+                &list(&[Value::Int(2), one[1].clone()]),
+                &list(&[Value::Int(2), one[0].clone()])
+            ),
+            Greater
+        );
+        assert_eq!(
+            numeric_type_cmp(&Value::from("a"), &Value::from("b")),
+            Equal
+        );
+        assert_eq!(first_difference([Equal, Less, Greater].into_iter()), Less);
+        assert_eq!(first_difference(std::iter::empty()), Equal);
+    }
+
+    #[test]
+    fn encode_with_hands_over_nested_numbers_in_order() {
+        let value = Value::List(Arc::from(vec![
+            Value::Int(1),
+            Value::from("a"),
+            Value::Decimal(decimal("2.5")),
+        ]));
+        let mut seen = Vec::new();
+        let mut custom = Vec::new();
+        encode_index_key_with(
+            &mut custom,
+            &value,
+            &mut |out: &mut Vec<u8>, number: &Value| {
+                seen.push(number.clone());
+                encode_index_key(out, number);
+            },
+        );
+        assert_eq!(seen, [Value::Int(1), Value::Decimal(decimal("2.5"))]);
+        let mut plain = Vec::new();
+        encode_index_key(&mut plain, &value);
+        assert_eq!(custom, plain);
+    }
+
+    /// The exact order of two plain decimal texts (`-12.5`, `0.001`).
+    fn plain_text_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+        fn parts(text: &str) -> (bool, &str, &str) {
+            let unsigned = text.strip_prefix('-').unwrap_or(text);
+            let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+            let (whole, fraction) = (
+                whole.trim_start_matches('0'),
+                fraction.trim_end_matches('0'),
+            );
+            let zero = whole.is_empty() && fraction.is_empty();
+            (text.starts_with('-') && !zero, whole, fraction)
+        }
+        let (a_negative, a_whole, a_fraction) = parts(a);
+        let (b_negative, b_whole, b_fraction) = parts(b);
+        let magnitude = a_whole
+            .len()
+            .cmp(&b_whole.len())
+            .then(a_whole.cmp(b_whole))
+            .then(a_fraction.cmp(b_fraction));
+        match (a_negative, b_negative) {
+            (false, false) => magnitude,
+            (true, true) => magnitude.reverse(),
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, false) => std::cmp::Ordering::Less,
+        }
+    }
+
+    /// Floats in every region the float-decimal conversions treat apart:
+    /// ordinary, beyond the decimal range, and nearer zero than 28 places.
+    fn float_strategy() -> impl Strategy<Value = f64> {
+        prop_oneof![
+            any::<f64>(),
+            -1e3f64..1e3,
+            -1e29f64..1e29,
+            -1e-20f64..1e-20,
+            (any::<i32>(), -40i32..20)
+                .prop_map(|(mantissa, exponent)| { f64::from(mantissa) * 10f64.powi(exponent) }),
+        ]
+    }
+
+    /// Whether one of `ranges` holds the index key of `value`.
+    fn ranges_reach(ranges: &[KeyRange], value: &Value) -> bool {
+        let mut key = Vec::new();
+        encode_index_key(&mut key, value);
+        ranges
+            .iter()
+            .any(|(start, end)| key >= *start && end.as_ref().is_none_or(|end| key < *end))
+    }
+
+    fn decimal_strategy() -> impl Strategy<Value = Decimal> {
+        let bound = (1i128 << 96) - 1;
+        (-bound..=bound, 0u32..=Decimal::MAX_SCALE).prop_map(|(mantissa, scale)| {
+            Decimal::try_from_i128_with_scale(mantissa, scale).expect("96-bit mantissa")
+        })
     }
 
     proptest! {
@@ -1115,6 +1734,7 @@ mod tests {
             any::<bool>().prop_map(Value::Bool),
             any::<i64>().prop_map(Value::Int),
             any::<f64>().prop_map(Value::Float),
+            decimal_strategy().prop_map(Value::Decimal),
             "\\PC{0,20}".prop_map(|s| Value::Text(Arc::from(s.as_str()))),
             prop::collection::vec(any::<u8>(), 0..20).prop_map(|b| Value::Bytes(Arc::from(b))),
         ];
@@ -1135,6 +1755,100 @@ mod tests {
             let mut reencoded = Vec::new();
             encode_value(&mut reencoded, &decoded);
             prop_assert_eq!(reencoded, buf);
+        }
+
+        #[test]
+        fn varint_u128_roundtrip(value in any::<u128>()) {
+            let mut buf = Vec::new();
+            encode_varint_u128(&mut buf, value);
+            let mut pos = 0;
+            prop_assert_eq!(decode_varint_u128(&buf, &mut pos).expect("decode"), value);
+            prop_assert_eq!(pos, buf.len());
+        }
+
+        #[test]
+        fn decimal_keys_are_order_preserving(a in decimal_strategy(), b in decimal_strategy()) {
+            let mut ka = Vec::new();
+            let mut kb = Vec::new();
+            encode_index_key(&mut ka, &Value::Decimal(a));
+            encode_index_key(&mut kb, &Value::Decimal(b));
+            prop_assert_eq!(ka.cmp(&kb), a.cmp(&b));
+        }
+
+        #[test]
+        fn float_decimal_order_agrees_with_equality(
+            float in any::<f64>(),
+            decimal in decimal_strategy(),
+        ) {
+            let (a, b) = (Value::Float(float), Value::Decimal(decimal));
+            let equal = value_equals(&a, &b) == Some(true);
+            prop_assert_eq!(a.cmp(&b) == std::cmp::Ordering::Equal, equal);
+            prop_assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
+            // Every float equal to a decimal is reached by an index seek.
+            if equal {
+                let mut key = Vec::new();
+                encode_index_key(&mut key, &a);
+                let ranges = equality_key_ranges(&b);
+                let reached = ranges
+                    .iter()
+                    .any(|(start, end)| key >= *start && end.as_ref().is_none_or(|end| key < *end));
+                prop_assert!(reached);
+            }
+        }
+
+        #[test]
+        fn equality_ranges_ascend_without_overlap(value in value_strategy()) {
+            let ranges = equality_key_ranges(&value);
+            for pair in ranges.windows(2) {
+                let end = pair[0].1.as_ref().expect("only the last range may be unbounded");
+                prop_assert!(*end <= pair[1].0);
+            }
+        }
+
+        #[test]
+        fn floats_survive_a_decimal_round_trip(float in float_strategy()) {
+            if let Some(decimal) = float_to_decimal(float) {
+                prop_assert_eq!(decimal_to_f64(decimal), float);
+                prop_assert_eq!(decimal_to_float(decimal), Some(float));
+                let (a, b) = (Value::Float(float), Value::Decimal(decimal));
+                prop_assert!(ranges_reach(&equality_key_ranges(&a), &b));
+                prop_assert!(ranges_reach(&equality_key_ranges(&b), &a));
+            }
+        }
+
+        #[test]
+        fn float_decimal_order_is_exact(
+            float in float_strategy(),
+            decimal in decimal_strategy(),
+            offset in -2i128..=2,
+        ) {
+            prop_assume!(float.is_finite());
+            // Besides an arbitrary decimal, one on the 28-place grid right
+            // next to the float, where the order is decided by its digits
+            // past the 28th.
+            let grid = (float * 1e28).clamp(-7.9e28, 7.9e28) as i128 + offset;
+            let near = Decimal::try_from_i128_with_scale(grid, 28).expect("in range");
+            for decimal in [decimal, near] {
+                let (a, b) = (Value::Float(float), Value::Decimal(decimal));
+                prop_assert_eq!(
+                    a.cmp(&b),
+                    plain_text_cmp(&format!("{float}"), &decimal.to_string()),
+                    "{} vs {}", float, decimal
+                );
+            }
+        }
+
+        #[test]
+        fn decimal_to_float_is_monotonic(a in decimal_strategy(), b in decimal_strategy()) {
+            let (low, high) = if a <= b { (a, b) } else { (b, a) };
+            prop_assert!(decimal_to_f64(low) <= decimal_to_f64(high));
+            // The nearest float equals the decimal exactly when it converts
+            // back to it.
+            let nearest = Value::Float(decimal_to_f64(a));
+            prop_assert_eq!(
+                nearest.cmp(&Value::Decimal(a)).is_eq(),
+                decimal_to_float(a).is_some()
+            );
         }
 
         #[test]
@@ -1203,6 +1917,7 @@ mod tests {
                 (false, true) => Ordering::Less,
                 (false, false) => x.total_cmp(y),
             },
+            (Value::Decimal(x), Value::Decimal(y)) => x.cmp(y),
             (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
             (Value::Null, Value::Null) => Ordering::Equal,
             (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
@@ -1228,7 +1943,8 @@ mod tests {
             Value::DateTime(_) => 12,
             Value::Duration(_) => 13,
             Value::Point(_) => 14,
-            Value::Map(_) | Value::Node(_) | Value::Edge(_) => 15,
+            Value::Decimal(_) => 15,
+            Value::Map(_) | Value::Node(_) | Value::Edge(_) => 16,
         }
     }
 

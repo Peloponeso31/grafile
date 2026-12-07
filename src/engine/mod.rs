@@ -19,9 +19,10 @@ use std::time::Duration;
 use hashbrown::{HashMap, HashSet};
 use indicatif::{ProgressBar, ProgressStyle};
 
+use rust_decimal::Decimal;
 use smallvec::SmallVec;
 
-use crate::btree::{Btree, TreeKind};
+use crate::btree::{Btree, Cursor, TreeKind};
 
 use crate::catalog::{Catalog, FulltextIndexDef, IndexKind, NodeIndexDef, Schema};
 use crate::cypher::{DdlConstraintKind, DdlEntity, DdlStatement};
@@ -33,7 +34,10 @@ use crate::fulltext::{
 use crate::matrix::{ANY_TYPE, Direction, FragmentKey, FragmentStore};
 use crate::pager::{DatabaseHeader, Pager};
 use crate::record::types::CypherType;
-use crate::record::{EdgeRecord, NodeRecord, Value, encode_index_key};
+use crate::record::{
+    EdgeRecord, NodeRecord, Value, decimal_to_float, decimal_to_int, encode_index_key,
+    encode_index_key_with, float_to_decimal,
+};
 use crate::vfs::{OpenMode, Vfs};
 
 pub use integrity::{Finding, FindingKind, IntegrityReport, IntegrityStats, RebuildSummary};
@@ -1341,8 +1345,18 @@ impl Database {
         let tree = Btree::from_root(def.root, TreeKind::Index);
         let mut cursor = tree.cursor();
         let mut out = Vec::new();
+        // `None` until the first seek, then whether the cursor is on a key.
+        let mut positioned = None;
         for (start, end) in &ranges {
-            let mut ok = cursor.seek_ge(&mut self.pager, start)?;
+            // The ranges ascend, so a cursor that finished an earlier range
+            // may already be at or past this one's start (an empty range
+            // then ends at once) or out of keys for every later range;
+            // either way the descent is saved.
+            let mut ok = match positioned {
+                Some(false) => break,
+                Some(true) if cursor.key() >= start.as_slice() => true,
+                _ => cursor.seek_ge(&mut self.pager, start)?,
+            };
             while ok && end.as_deref().is_none_or(|end| cursor.key() < end) {
                 let key = cursor.key();
                 let id_bytes: [u8; 8] = key[key.len() - 8..]
@@ -1351,6 +1365,7 @@ impl Database {
                 out.push(u64::from_be_bytes(id_bytes));
                 ok = cursor.next(&mut self.pager)?;
             }
+            positioned = Some(ok);
         }
         // Ids ascend within one stored value only; numeric twins and list
         // ranges span several values and need a merge.
@@ -2455,19 +2470,20 @@ impl Database {
     }
 
     /// Whether `tree` holds an entry whose values equal `values` under
-    /// Cypher equality (so `1` matches an entry stored for `1.0`).
+    /// Cypher equality (so `1` matches an entry stored for `1.0`, and
+    /// `[1, 2]` one stored for `[1.0m, 2]`).
     fn any_prefix_present<'v>(
         &mut self,
         tree: &Btree,
         values: impl Iterator<Item = &'v Value>,
     ) -> Result<bool> {
-        let mut cursor = tree.cursor();
-        for prefix in equal_value_prefixes(values) {
-            if cursor.seek_ge(&mut self.pager, &prefix)? && cursor.key().starts_with(&prefix) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let pieces = probe_pieces(values);
+        equal_key_present(
+            &mut self.pager,
+            &mut tree.cursor(),
+            &pieces,
+            &mut Vec::with_capacity(64),
+        )
     }
 
     fn delete_edge_index_entry(
@@ -2643,6 +2659,7 @@ fn validate_property_value(value: &Value) -> Result<()> {
         | Value::Bool(_)
         | Value::Int(_)
         | Value::Float(_)
+        | Value::Decimal(_)
         | Value::Text(_)
         | Value::Bytes(_)
         | Value::Date(_)
@@ -2691,48 +2708,150 @@ fn edge_index_prefix(record: &EdgeRecord, def: &crate::catalog::EdgeIndexDef) ->
     Some(prefix)
 }
 
-/// The other numeric value equal to `value` under Cypher equality: the
-/// float of an integer it represents exactly, or the integer of an
-/// integral float in range.
-fn numeric_twin(value: &Value) -> Option<Value> {
+/// The integer equal to an integral float in range.
+fn float_to_int(float: f64) -> Option<i64> {
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    (float.fract() == 0.0 && (-TWO_POW_63..TWO_POW_63).contains(&float)).then_some(float as i64)
+}
+
+/// The other numeric values equal to `value` under Cypher equality, one per
+/// numeric type: the float of an integer it represents exactly, the integer
+/// of an integral float or decimal in range, and the decimal or float that
+/// a float or decimal converts to exactly. Zero also has the other float
+/// zero.
+fn numeric_twins(value: &Value) -> SmallVec<[Value; 3]> {
+    let mut twins = SmallVec::new();
     match value {
         Value::Int(integer) => {
             let float = *integer as f64;
             // Compare in i128: `i64::MAX as f64` rounds up to 2^63, which an
             // `as i64` cast would saturate back to `i64::MAX`.
-            (float as i128 == i128::from(*integer)).then_some(Value::Float(float))
+            if float as i128 == i128::from(*integer) {
+                twins.push(Value::Float(float));
+            }
+            twins.push(Value::Decimal(Decimal::from(*integer)));
         }
         Value::Float(float) => {
-            const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
-            (float.fract() == 0.0 && (-TWO_POW_63..TWO_POW_63).contains(float))
-                .then_some(Value::Int(*float as i64))
+            twins.extend(float_to_int(*float).map(Value::Int));
+            twins.extend(float_to_decimal(*float).map(Value::Decimal));
         }
+        Value::Decimal(decimal) => {
+            twins.extend(decimal_to_int(*decimal).map(Value::Int));
+            twins.extend(decimal_to_float(*decimal).map(Value::Float));
+        }
+        _ => {}
+    }
+    let zero = match value {
+        Value::Int(integer) => *integer == 0,
+        Value::Float(float) => *float == 0.0,
+        Value::Decimal(decimal) => decimal.is_zero(),
+        _ => false,
+    };
+    if zero {
+        // `0.0` and `-0.0` have distinct keys; the float twin (or the value
+        // itself) is `0.0`, except for `-0.0`, whose twin is then `0.0`.
+        let negative = matches!(value, Value::Float(float) if float.is_sign_negative());
+        twins.push(Value::Float(if negative { 0.0 } else { -0.0 }));
+    }
+    twins
+}
+
+/// One piece of the index key of the values a unique index probes for:
+/// bytes every equal key shares, or a number that an equal key may hold as
+/// any of several numeric types.
+#[derive(Debug, Clone, PartialEq)]
+enum ProbePiece {
+    Fixed(Vec<u8>),
+    Number(SmallVec<[Value; 4]>),
+}
+
+/// Split the index key of `values` at every number, top-level or inside a
+/// list, so [`equal_key_present`] can try each number's [`numeric_twins`].
+fn probe_pieces<'v>(values: impl Iterator<Item = &'v Value>) -> Vec<ProbePiece> {
+    let mut pieces = Vec::new();
+    let mut fixed = Vec::new();
+    for value in values {
+        encode_index_key_with(
+            &mut fixed,
+            value,
+            &mut |fixed: &mut Vec<u8>, number: &Value| {
+                if !fixed.is_empty() {
+                    pieces.push(ProbePiece::Fixed(std::mem::take(fixed)));
+                }
+                let mut equal = SmallVec::new();
+                equal.push(number.clone());
+                equal.extend(numeric_twins(number));
+                pieces.push(ProbePiece::Number(equal));
+            },
+        );
+    }
+    if !fixed.is_empty() {
+        pieces.push(ProbePiece::Fixed(fixed));
+    }
+    pieces
+}
+
+/// Whether an index key starts with `prefix` followed by `pieces`, with each
+/// number in any of its numeric types.
+///
+/// The search extends `prefix` piece by piece and gives up on a number's
+/// type as soon as no key starts with it, so it costs a few seeks per
+/// number instead of one per combination of types.
+fn equal_key_present(
+    pager: &mut Pager,
+    cursor: &mut Cursor,
+    pieces: &[ProbePiece],
+    prefix: &mut Vec<u8>,
+) -> Result<bool> {
+    let Some((piece, rest)) = pieces.split_first() else {
+        return key_with_prefix(pager, cursor, prefix);
+    };
+    let length = prefix.len();
+    let found = match piece {
+        ProbePiece::Fixed(bytes) => {
+            prefix.extend_from_slice(bytes);
+            equal_key_present(pager, cursor, rest, prefix)?
+        }
+        ProbePiece::Number(equal) => {
+            let mut found = false;
+            for number in equal {
+                prefix.truncate(length);
+                encode_index_key(prefix, number);
+                // The seek that prunes a type also settles a final number.
+                if key_with_prefix(pager, cursor, prefix)?
+                    && (rest.is_empty() || equal_key_present(pager, cursor, rest, prefix)?)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        }
+    };
+    prefix.truncate(length);
+    Ok(found)
+}
+
+/// Whether some key in the cursor's tree starts with `prefix`.
+fn key_with_prefix(pager: &mut Pager, cursor: &mut Cursor, prefix: &[u8]) -> Result<bool> {
+    Ok(cursor.seek_ge(pager, prefix)? && cursor.key().starts_with(prefix))
+}
+
+/// The one representative of a number's equality class under Cypher
+/// equality: an integer, else a decimal, else a float (zeros included).
+fn canonical_number(value: &Value) -> Option<Value> {
+    match value {
+        Value::Float(float) => float_to_int(*float)
+            .map(Value::Int)
+            .or_else(|| float_to_decimal(*float).map(Value::Decimal)),
+        Value::Decimal(decimal) => decimal_to_int(*decimal).map(Value::Int),
         _ => None,
     }
 }
 
-/// Every encoded index prefix whose values equal `values` under Cypher
-/// equality: each numeric value also appears as its [`numeric_twin`].
-fn equal_value_prefixes<'v>(values: impl Iterator<Item = &'v Value>) -> Vec<Vec<u8>> {
-    let mut prefixes = vec![Vec::new()];
-    for value in values {
-        let twin = numeric_twin(value);
-        let twin_prefixes = twin.as_ref().map(|_| prefixes.clone());
-        for prefix in &mut prefixes {
-            encode_index_key(prefix, value);
-        }
-        if let (Some(twin), Some(mut twin_prefixes)) = (twin, twin_prefixes) {
-            for prefix in &mut twin_prefixes {
-                encode_index_key(prefix, &twin);
-            }
-            prefixes.extend(twin_prefixes);
-        }
-    }
-    prefixes
-}
-
 /// Value tuples seen while backfilling a unique index, compared under Cypher
-/// equality by encoding integral floats as integers.
+/// equality by encoding each number, inside lists too, as its
+/// [`canonical_number`].
 struct UniqueValues {
     seen: Option<HashSet<Vec<u8>>>,
 }
@@ -2752,13 +2871,14 @@ impl UniqueValues {
         };
         let mut canonical = Vec::new();
         for value in values {
-            match value {
-                Value::Float(_) => match numeric_twin(value) {
-                    Some(integer) => encode_index_key(&mut canonical, &integer),
-                    None => encode_index_key(&mut canonical, value),
+            encode_index_key_with(
+                &mut canonical,
+                value,
+                &mut |out: &mut Vec<u8>, number: &Value| match canonical_number(number) {
+                    Some(number) => encode_index_key(out, &number),
+                    None => encode_index_key(out, number),
                 },
-                _ => encode_index_key(&mut canonical, value),
-            }
+            );
         }
         seen.insert(canonical)
     }
@@ -2936,6 +3056,74 @@ mod tests {
     use super::*;
     use crate::vfs::OpenMode;
     use crate::vfs::mem::{MemVfs, new_store};
+
+    #[test]
+    fn numeric_twins_cover_every_type_and_both_zeros() {
+        let half = Decimal::new(5, 1);
+        assert_eq!(
+            numeric_twins(&Value::Float(0.5)).as_slice(),
+            [Value::Decimal(half)]
+        );
+        assert_eq!(
+            numeric_twins(&Value::Int(0)).as_slice(),
+            [
+                Value::Float(0.0),
+                Value::Decimal(Decimal::ZERO),
+                Value::Float(-0.0)
+            ]
+        );
+        let negative_zero = numeric_twins(&Value::Float(-0.0));
+        assert!(
+            negative_zero
+                .iter()
+                .any(|twin| matches!(twin, Value::Float(zero) if zero.is_sign_positive()))
+        );
+        assert!(numeric_twins(&Value::from("1")).is_empty());
+    }
+
+    #[test]
+    fn probe_pieces_split_at_every_number() {
+        let list = Value::List(Arc::from(vec![Value::from("a"), Value::Int(1)]));
+        let pieces = probe_pieces([Value::Bool(true), list].iter());
+        let kinds: Vec<&str> = pieces
+            .iter()
+            .map(|piece| match piece {
+                ProbePiece::Fixed(_) => "fixed",
+                ProbePiece::Number(_) => "number",
+            })
+            .collect();
+        // `true` and the list's tag and text, the 1, then the list's end.
+        assert_eq!(kinds, ["fixed", "number", "fixed"]);
+        let ProbePiece::Number(equal) = &pieces[1] else {
+            unreachable!("checked above");
+        };
+        assert_eq!(
+            equal.as_slice(),
+            [
+                Value::Int(1),
+                Value::Float(1.0),
+                Value::Decimal(Decimal::ONE)
+            ]
+        );
+    }
+
+    #[test]
+    fn unique_values_unify_numbers_inside_lists() {
+        let mut seen = UniqueValues::new(true);
+        let list = |items: Vec<Value>| Value::List(Arc::from(items));
+        assert!(seen.insert([list(vec![Value::Int(1), Value::Float(0.5)])].iter()));
+        assert!(
+            !seen.insert(
+                [list(vec![
+                    Value::Decimal(Decimal::new(10, 1)),
+                    Value::Decimal(Decimal::new(5, 1))
+                ])]
+                .iter()
+            )
+        );
+        assert!(seen.insert([list(vec![Value::Int(1), Value::Float(0.25)])].iter()));
+        assert!(UniqueValues::new(false).insert([Value::Int(1)].iter()));
+    }
 
     fn temp_db() -> Database {
         Database::create(Arc::new(MemVfs::new()), Path::new("engine.db"), 4096).expect("create db")

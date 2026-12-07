@@ -11,8 +11,9 @@ pub const FORMAT_MAJOR: u16 = 0;
 /// names, key lists and kinds, plus NOT NULL constraints). Older minors load
 /// unchanged; builds from before minor 3 reject files that contain the new
 /// catalog entry kinds; minor 4 adds node fulltext index entries, which
-/// minor-3 builds reject the same way.
-pub const FORMAT_MINOR: u16 = 4;
+/// minor-3 builds reject the same way; minor 5 adds the decimal record tag,
+/// which older builds reject when they decode a record holding one.
+pub const FORMAT_MINOR: u16 = 5;
 
 /// Size of the common page header in bytes.
 pub const PAGE_HEADER_SIZE: usize = 20;

@@ -1,6 +1,6 @@
 # grafile on-disk format
 
-Version 0.4 (format major 0, minor 4). All multi-byte integers are
+Version 0.5 (format major 0, minor 5). All multi-byte integers are
 little-endian unless stated otherwise. The database is a single file; a
 transient `-journal` sidecar exists only while a write transaction is in
 flight (see [Transactions](#transactions)).
@@ -243,8 +243,13 @@ Values are encoded with a 1-byte tag followed by payload:
 | 12 | datetime | zigzag varint local seconds + varint nanoseconds + zigzag varint offset seconds + varint zone length (+1) and UTF-8 zone name (0 when absent) |
 | 13 | duration | zigzag varint months + days + seconds + nanoseconds |
 | 14 | point | 4-byte LE srid + 8-byte LE `x` + 8-byte LE `y` + 8-byte LE `z` (NaN when the point is 2D) |
+| 15 | decimal (format minor 5) | zigzag LEB128 varint of the 96-bit mantissa (as `i128`) + 1-byte scale (0..=28); value = mantissa / 10^scale, scale kept as written |
 
 Null properties are not stored (Cypher treats them as absent).
+
+Builds older than format minor 5 fail with `unknown value tag 15` when they
+decode a record holding a decimal; files without decimals stay readable by
+them.
 
 Node record: `[label count varint][label ids as delta varints][property count varint][(key id varint, value)*]`, labels and property keys sorted ascending.
 
@@ -257,8 +262,12 @@ bitwise-negated), for text the escaped bytes with `0x00` mapped to
 values (tags 8-14) are encoded as their comparable components (days since
 epoch, nanoseconds of day, instants as wide sign-flipped integers, the
 normalized duration length, point coordinates as order-preserving floats),
-each field sign-flipped where signed. Composite keys concatenate encoded
-fields.
+each field sign-flipped where signed. Decimals (tag 15) encode as their
+floor as a sign-flipped big-endian `i128`, then the fraction in units of
+`10^-28` as a big-endian `u128`, so equal decimals of different scales
+(`1.0`, `1.00`) share one key. Integers, floats and decimals keep separate
+tags; lookups probe every numeric tag a value can equal. Composite keys
+concatenate encoded fields.
 
 ## Freelist
 
