@@ -251,7 +251,7 @@ is deliberately not Lucene-compatible.
 | Expressions | parameters, list and map literals, map projections (`n{.name, .*}`), indexing and slicing, list comprehensions, `all`/`any`/`none`/`single`, `reduce`, `CASE`, `EXISTS { }` and `COUNT { }`, string predicates and `=~`, `\|\|` concatenation, `IS :: TYPE`, three-valued logic |
 | Aggregation | `count`, `sum`, `avg`, `min`, `max`, `collect`, `percentileCont`, `percentileDisc`, `stDev`, `stDevP`, with `DISTINCT` |
 | Functions | graph accessors (`elementId`), conversions including `toXOrNull` and `toXList`, `valueType`, `isEmpty`, `nullIf`, list, string (`btrim`, `trim(BOTH ... FROM ...)`) and math libraries, `randomUUID`, `coalesce`; unknown names suggest close matches |
-| Types | `date`, `time`, `localtime`, `datetime`, `localdatetime` (IANA zones), `duration`, `point` (cartesian and WGS-84) with ISO 8601 parsing, arithmetic, truncation and `distance()` |
+| Types | `date`, `time`, `localtime`, `datetime`, `localdatetime` (IANA zones), `duration`, `point` (cartesian and WGS-84) with ISO 8601 parsing, arithmetic, truncation and `distance()`; exact `decimal` (a grafile extension: `12.50m` literals, `toDecimal()`, 28 fractional digits with results rounded there, never mixed with floats implicitly) |
 | Procedures | `db.labels`, `db.propertyKeys`, `db.relationshipTypes`, `db.indexes`, `db.constraints`, `db.schema.nodeTypeProperties`, `db.schema.relTypeProperties`, `db.awaitIndexes`, `db.index.fulltext.queryNodes` |
 
 Unsupported features fail with a clear `Unsupported` error instead of a wrong

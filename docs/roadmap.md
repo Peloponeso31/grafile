@@ -135,7 +135,7 @@ copy, so today an application must stop writing to back up safely.
   `tests/backup.rs` takes a backup after every commit while the next one
   runs and asserts each backup equals one committed state.
 
-### 9.4 Decimal type — Medium
+### 9.4 Decimal type — Medium [done]
 
 Grafile has integers and floats only. Floats can't hold money exactly
 (`0.1 + 0.2` returns `0.30000000000000004`), so applications store amounts as
@@ -147,6 +147,32 @@ integer cents and convert at every boundary.
   and an FFI column kind. This bumps the format minor.
 - openCypher and Neo4j have no decimal type, so this is a grafile extension,
   verified by unit and integration tests.
+- Delivered on `rust_decimal` (96-bit mantissa, scale 0..=28) as record tag
+  15 in format minor 5. Literals take an `m` suffix (`12.50m`); decimal with
+  integer gives a decimal, decimal with float is a `TypeError`, and float
+  functions (`sqrt`, `stDev`, ...) refuse decimals. Equality and ordering are
+  numeric across all three types (`0.1 = 0.1m` through the float's shortest
+  text), so index seeks and unique constraints treat `10`, `10.0` and
+  `10.00m` as one value; the model tests store values in all three types.
+  JSON and `grafile_column_text` (kind `GRAFILE_DECIMAL`) render the exact
+  text. The cross-version fixture cannot hold decimals (older builds can't
+  parse them); the 0.5.0 fixture will.
+- Rules settled while hardening it:
+  - Sums, differences and products keep their scale (`1.50m * 2` is `3.00`).
+    Quotients, averages and negative powers drop trailing zeros
+    (`10m / 4` is `2.5`), and results needing more than 28 fractional digits
+    round there.
+  - Literals and `toDecimal()` text are exact. Trailing fractional zeros past
+    what fits are dropped; any other excess is an error. `toDecimal()` of a
+    float nearer zero than 28 places rounds (`toDecimal(4e-29)` is `0`).
+  - Row `DISTINCT` and `UNION` keep numeric types apart, as they did for
+    `1` and `1.0`; aggregate `DISTINCT` unifies them.
+  - Unique constraints compare numbers inside lists across types as well
+    (`[1, 2]` collides with `[1.0m, 2]`). Each number costs a few index
+    seeks, pruned to the types actually stored.
+  - The same work fixed two older bugs: `DISTINCT`/`UNION` kept a duplicate
+    when equal-ordering values of different types interleaved (`1, 1.0, 1`),
+    and unique constraints let `[1, 2]` and `[1.0, 2]` coexist.
 
 ### 9.5 WAL mode — Medium
 
