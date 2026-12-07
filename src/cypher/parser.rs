@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use recursive::recursive;
 use rust_decimal::Decimal;
 
 use super::ast::*;
@@ -16,9 +17,7 @@ use crate::record::types::{BaseType, CypherType};
 
 /// Parse a full Cypher query.
 pub fn parse(source: &str) -> Result<Query> {
-    let mut parser = parser_for(source)?;
-    let query = parser.parse_query()?;
-    Ok(query)
+    parser_for(source)?.parse_query()
 }
 
 /// One alternative of a GQL type union.
@@ -38,11 +37,11 @@ fn is_statement_prefix(word: &str) -> bool {
 
 /// Parse a statement: a DDL command, a query, or `EXPLAIN` of either.
 pub fn parse_statement(source: &str) -> Result<Statement> {
-    let mut parser = parser_for(source)?;
-    parser.parse_statement()
+    parser_for(source)?.parse_statement()
 }
 
 fn parser_for(source: &str) -> Result<Parser<'_>> {
+    reserve_red_zone();
     let tokens = lex(source).map_err(|(start, _)| {
         let (line, column) = line_column(source, start);
         Error::syntax(format!("invalid character at line {line} column {column}"))
@@ -51,13 +50,80 @@ fn parser_for(source: &str) -> Result<Parser<'_>> {
         source,
         tokens,
         pos: 0,
+        depth: 0,
+        level: Level::default(),
     })
+}
+
+/// The deepest a query's tree may be, counting expression levels,
+/// subqueries and clause bodies. Parsing, planning and compiling grow their
+/// stack on demand, but cloning and dropping a tree recurse once per level
+/// without that guard; 250 levels keeps them within a 512 KiB thread stack
+/// in release builds (the `regex` crate's nesting limit is 250 as well).
+const MAX_DEPTH: usize = 250;
+
+/// Stack that must remain for a function marked `#[recursive]` to keep
+/// running on the current stack rather than move to a fresh segment.
+/// Cloning and dropping a query tree recurse once per level without that
+/// guard, so the margin must hold the deepest tree [`MAX_DEPTH`] admits;
+/// debug builds use frames several times larger.
+const RED_ZONE: usize = if cfg!(debug_assertions) {
+    1024 * 1024
+} else {
+    384 * 1024
+};
+
+/// Raise the process-wide red zone of `#[recursive]` functions (parsing,
+/// planning and compiling) to [`RED_ZONE`], keeping any larger value the
+/// host application chose.
+fn reserve_red_zone() {
+    if recursive::get_minimum_stack_size() < RED_ZONE {
+        recursive::set_minimum_stack_size(RED_ZONE);
+    }
+}
+
+/// The left-deep chains the parser builds in loops rather than by
+/// recursion: each link wraps the chain so far in one more node.
+#[derive(Debug, Clone, Copy)]
+enum Chain {
+    Or,
+    Xor,
+    And,
+    Comparison,
+    Membership,
+    Additive,
+    Multiplicative,
+    Power,
+    Postfix,
+}
+
+/// What is known of the tree parsed at one nesting level so far.
+#[derive(Debug, Default)]
+struct Level {
+    /// The longest chain of each [`Chain`] kind built at this level.
+    chains: [usize; 9],
+    /// The bound of the deepest tree parsed one level down.
+    inner: usize,
+}
+
+impl Level {
+    /// An upper bound of the depth of the tree parsed at this level. A path
+    /// from its root meets one node of the level's own, at most one chain
+    /// of each kind, and then a tree parsed one level down.
+    fn bound(&self) -> usize {
+        1 + self.chains.iter().sum::<usize>() + self.inner
+    }
 }
 
 struct Parser<'a> {
     source: &'a str,
     tokens: Vec<Spanned>,
     pos: usize,
+    /// Nested parsing calls (expressions, clauses, paths, types) the parser
+    /// is inside of right now.
+    depth: usize,
+    /// The level the parser is at.
+    level: Level,
 }
 
 impl<'a> Parser<'a> {
@@ -138,7 +204,7 @@ impl<'a> Parser<'a> {
     fn parse_query(&mut self) -> Result<Query> {
         let mut parts = vec![QueryPart {
             union_all: false,
-            clauses: self.parse_clauses()?,
+            clauses: self.parse_concluded_clauses()?,
         }];
         let mut union_all = None;
         while self.eat(Token::Union) {
@@ -152,8 +218,15 @@ impl<'a> Parser<'a> {
             }
             parts.push(QueryPart {
                 union_all: all,
-                clauses: self.parse_clauses()?,
+                clauses: self.parse_concluded_clauses()?,
             });
+        }
+        if parts.len() > 1
+            && parts
+                .iter()
+                .any(|part| !matches!(part.clauses.last(), Some(Clause::Return { .. })))
+        {
+            return self.fail("every query combined by UNION must end with RETURN");
         }
         // Optional trailing semicolon.
         self.eat(Token::Semicolon);
@@ -183,7 +256,7 @@ impl<'a> Parser<'a> {
             if text.eq_ignore_ascii_case("show") {
                 let mut clauses = vec![self.parse_show()?];
                 if !matches!(self.peek(), None | Some(Token::Semicolon)) {
-                    clauses.extend(self.parse_clauses()?);
+                    clauses.extend(self.parse_concluded_clauses()?);
                 }
                 self.eat(Token::Semicolon);
                 if self.peek().is_some() {
@@ -500,12 +573,37 @@ impl<'a> Parser<'a> {
             && self.peek() != Some(Token::Union)
             && self.peek() != Some(Token::RBrace)
         {
-            clauses.push(self.parse_clause()?);
+            if matches!(clauses.last(), Some(Clause::Return { .. })) {
+                return self.fail("RETURN can only be used at the end of the query");
+            }
+            clauses.push(self.nested(Self::parse_clause)?);
         }
         if clauses.is_empty() {
             return self.fail("empty query");
         }
         Ok(clauses)
+    }
+
+    /// [`Self::parse_clauses`] for a query or `CALL { }` body, which must
+    /// end with `RETURN`, an updating clause or a call: a reading clause
+    /// at the end would compute rows nobody sees. (`EXISTS { }` and
+    /// `COUNT { }` bodies may end with `MATCH`.)
+    fn parse_concluded_clauses(&mut self) -> Result<Vec<Clause>> {
+        let clauses = self.parse_clauses()?;
+        let last = match clauses.last() {
+            Some(Clause::Match(MatchClause { optional: true, .. })) => Some("OPTIONAL MATCH"),
+            Some(Clause::Match(_)) => Some("MATCH"),
+            Some(Clause::With { .. }) => Some("WITH"),
+            Some(Clause::Unwind { .. }) => Some("UNWIND"),
+            Some(Clause::LoadCsv { .. }) => Some("LOAD CSV"),
+            _ => None,
+        };
+        match last {
+            Some(name) => self.fail(format!(
+                "a query cannot end with {name}; finish it with RETURN or an updating clause"
+            )),
+            None => Ok(clauses),
+        }
     }
 
     fn parse_clause(&mut self) -> Result<Clause> {
@@ -848,7 +946,7 @@ impl<'a> Parser<'a> {
                 };
                 self.advance();
                 self.advance();
-                let inner = self.parse_path()?;
+                let inner = self.nested(Self::parse_path)?;
                 self.expect(Token::RParen, "')' to close shortestPath")?;
                 return Ok(PatternPath {
                     variable,
@@ -930,7 +1028,7 @@ impl<'a> Parser<'a> {
         self.expect(Token::Pipe, "'|' before the FOREACH body")?;
         let mut clauses = Vec::new();
         while self.peek() != Some(Token::RParen) {
-            clauses.push(self.parse_clause()?);
+            clauses.push(self.nested(Self::parse_clause)?);
         }
         self.expect(Token::RParen, "')' to close FOREACH")?;
         if clauses.is_empty() {
@@ -1009,7 +1107,7 @@ impl<'a> Parser<'a> {
     /// `IN TRANSACTIONS [OF n ROWS]` suffix.
     fn parse_call_subquery(&mut self, scope: Option<Vec<String>>) -> Result<Clause> {
         self.expect(Token::LBrace, "'{' to open the CALL subquery")?;
-        let clauses = self.parse_clauses()?;
+        let clauses = self.parse_concluded_clauses()?;
         self.expect(Token::RBrace, "'}' to close the CALL subquery")?;
         let transactions = if self.eat(Token::In) {
             self.expect_ident_text("transactions")?;
@@ -1082,10 +1180,12 @@ impl<'a> Parser<'a> {
         // `:T|:U` spells the second alternative with its own colon.
         self.eat(Token::Colon);
         if self.eat(Token::Bang) {
-            return Ok(LabelExpr::Not(Box::new(self.parse_label_unary()?)));
+            return Ok(LabelExpr::Not(Box::new(
+                self.nested(Self::parse_label_unary)?,
+            )));
         }
         if self.eat(Token::LParen) {
-            let expr = self.parse_label_expr()?;
+            let expr = self.nested(Self::parse_label_expr)?;
             self.expect(Token::RParen, "')' to close a label expression")?;
             return Ok(expr);
         }
@@ -1226,39 +1326,94 @@ impl<'a> Parser<'a> {
     // ---- expressions ----
 
     fn parse_expr(&mut self) -> Result<Expr> {
-        self.parse_or()
+        self.nested(Self::parse_or)
+    }
+
+    /// Run `parse` one level deeper. Every recursive cycle of the parser
+    /// passes through here, which grows the stack when it runs low and,
+    /// with [`Self::chained`], keeps the tree within [`MAX_DEPTH`] before
+    /// it gets any deeper.
+    #[recursive]
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_DEPTH {
+            return self.too_deep();
+        }
+        self.depth += 1;
+        let outer = std::mem::take(&mut self.level);
+        let result = parse(self);
+        let bound = self.level.bound();
+        self.level = outer;
+        self.depth -= 1;
+        self.level.inner = self.level.inner.max(bound);
+        let parsed = result?;
+        self.check_depth()?;
+        Ok(parsed)
+    }
+
+    /// Record that a chain of kind `chain` now has `links` links.
+    fn chained(&mut self, chain: Chain, links: usize) -> Result<()> {
+        let longest = &mut self.level.chains[chain as usize];
+        *longest = (*longest).max(links);
+        self.check_depth()
+    }
+
+    /// Fail once the levels the parser is inside of plus the tree at this
+    /// level could be deeper than [`MAX_DEPTH`].
+    fn check_depth(&self) -> Result<()> {
+        if self.depth + self.level.bound() > MAX_DEPTH {
+            return self.too_deep();
+        }
+        Ok(())
+    }
+
+    fn too_deep<T>(&self) -> Result<T> {
+        self.fail(format!(
+            "query is nested too deeply (more than {MAX_DEPTH} levels; \
+             each chained operator adds one)"
+        ))
+    }
+
+    /// Parse a left-associative chain `operand (op operand)*`, where `op_of`
+    /// names the operator a token stands for.
+    fn parse_chain(
+        &mut self,
+        chain: Chain,
+        operand: fn(&mut Self) -> Result<Expr>,
+        op_of: fn(Token) -> Option<BinaryOp>,
+    ) -> Result<Expr> {
+        let mut left = operand(self)?;
+        let mut links = 0;
+        while let Some(op) = self.peek().and_then(op_of) {
+            self.advance();
+            links += 1;
+            self.chained(chain, links)?;
+            let right = operand(self)?;
+            left = binary(op, left, right);
+        }
+        Ok(left)
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
-        let mut left = self.parse_xor()?;
-        while self.eat(Token::Or) {
-            let right = self.parse_xor()?;
-            left = binary(BinaryOp::Or, left, right);
-        }
-        Ok(left)
+        self.parse_chain(Chain::Or, Self::parse_xor, |token| {
+            (token == Token::Or).then_some(BinaryOp::Or)
+        })
     }
 
     fn parse_xor(&mut self) -> Result<Expr> {
-        let mut left = self.parse_and()?;
-        while self.eat(Token::Xor) {
-            let right = self.parse_and()?;
-            left = binary(BinaryOp::Xor, left, right);
-        }
-        Ok(left)
+        self.parse_chain(Chain::Xor, Self::parse_and, |token| {
+            (token == Token::Xor).then_some(BinaryOp::Xor)
+        })
     }
 
     fn parse_and(&mut self) -> Result<Expr> {
-        let mut left = self.parse_not()?;
-        while self.eat(Token::And) {
-            let right = self.parse_not()?;
-            left = binary(BinaryOp::And, left, right);
-        }
-        Ok(left)
+        self.parse_chain(Chain::And, Self::parse_not, |token| {
+            (token == Token::And).then_some(BinaryOp::And)
+        })
     }
 
     fn parse_not(&mut self) -> Result<Expr> {
         if self.eat(Token::Not) {
-            let expr = self.parse_not()?;
+            let expr = self.nested(Self::parse_not)?;
             return Ok(Expr::Unary {
                 op: UnaryOp::Not,
                 expr: Box::new(expr),
@@ -1285,6 +1440,8 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.advance();
+            // `a < b < c` nests as `(a < b) AND (b < c)`.
+            self.chained(Chain::Comparison, conjuncts.len() + 1)?;
             let right = self.parse_membership()?;
             conjuncts.push(binary(op, left.clone(), right.clone()));
             left = right;
@@ -1307,6 +1464,7 @@ impl<'a> Parser<'a> {
     /// comparison operators: `a = b IN c` is `a = (b IN c)`.
     fn parse_membership(&mut self) -> Result<Expr> {
         let mut left = self.parse_additive()?;
+        let mut links = 0;
         loop {
             let op = match self.peek() {
                 Some(Token::In) => BinaryOp::In,
@@ -1321,6 +1479,8 @@ impl<'a> Parser<'a> {
             } else if op == BinaryOp::EndsWith {
                 self.expect(Token::With, "WITH after ENDS")?;
             }
+            links += 1;
+            self.chained(Chain::Membership, links)?;
             let right = self.parse_additive()?;
             left = binary(op, left, right);
         }
@@ -1328,45 +1488,36 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_additive(&mut self) -> Result<Expr> {
-        let mut left = self.parse_multiplicative()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Plus) => BinaryOp::Add,
-                Some(Token::Minus) => BinaryOp::Sub,
-                Some(Token::DoublePipe) => BinaryOp::Concat,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_multiplicative()?;
-            left = binary(op, left, right);
-        }
-        Ok(left)
+        self.parse_chain(
+            Chain::Additive,
+            Self::parse_multiplicative,
+            |token| match token {
+                Token::Plus => Some(BinaryOp::Add),
+                Token::Minus => Some(BinaryOp::Sub),
+                Token::DoublePipe => Some(BinaryOp::Concat),
+                _ => None,
+            },
+        )
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr> {
-        let mut left = self.parse_power()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Star) => BinaryOp::Mul,
-                Some(Token::Slash) => BinaryOp::Div,
-                Some(Token::Percent) => BinaryOp::Mod,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_power()?;
-            left = binary(op, left, right);
-        }
-        Ok(left)
+        self.parse_chain(
+            Chain::Multiplicative,
+            Self::parse_power,
+            |token| match token {
+                Token::Star => Some(BinaryOp::Mul),
+                Token::Slash => Some(BinaryOp::Div),
+                Token::Percent => Some(BinaryOp::Mod),
+                _ => None,
+            },
+        )
     }
 
     /// Exponentiation is left-associative: `4 ^ 6 ^ 3` is `(4 ^ 6) ^ 3`.
     fn parse_power(&mut self) -> Result<Expr> {
-        let mut left = self.parse_unary()?;
-        while self.eat(Token::Caret) {
-            let right = self.parse_unary()?;
-            left = binary(BinaryOp::Pow, left, right);
-        }
-        Ok(left)
+        self.parse_chain(Chain::Power, Self::parse_unary, |token| {
+            (token == Token::Caret).then_some(BinaryOp::Pow)
+        })
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
@@ -1377,14 +1528,14 @@ impl<'a> Parser<'a> {
             if let Some(literal) = self.try_parse_negative_number()? {
                 return Ok(literal);
             }
-            let expr = self.parse_unary()?;
+            let expr = self.nested(Self::parse_unary)?;
             return Ok(Expr::Unary {
                 op: UnaryOp::Neg,
                 expr: Box::new(expr),
             });
         }
         if self.eat(Token::Plus) {
-            return self.parse_unary();
+            return self.nested(Self::parse_unary);
         }
         self.parse_postfix()
     }
@@ -1443,7 +1594,15 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self) -> Result<Expr> {
         let mut expr = self.parse_primary()?;
+        let mut links = 0;
         loop {
+            if matches!(
+                self.peek(),
+                Some(Token::Is | Token::LBrace | Token::Dot | Token::LBracket | Token::Colon)
+            ) {
+                links += 1;
+                self.chained(Chain::Postfix, links)?;
+            }
             match self.peek() {
                 // `IS [NOT] NULL` binds tighter than comparisons:
                 // `false = true IS NULL` is `false = (true IS NULL)`.
@@ -1709,7 +1868,7 @@ impl<'a> Parser<'a> {
             }
             "list" | "array" => {
                 self.expect(Token::Less, "'<' after LIST")?;
-                let element = self.parse_cypher_type()?;
+                let element = self.nested(Self::parse_cypher_type)?;
                 self.expect(Token::Greater, "'>' to close LIST<...>")?;
                 BaseType::List(Box::new(element))
             }
@@ -2755,6 +2914,89 @@ mod tests {
         ] {
             assert!(parse(source).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn return_must_end_the_query() {
+        for source in [
+            "RETURN 1 AS x MATCH (n) RETURN n",
+            "MATCH (n) RETURN n RETURN n",
+        ] {
+            let err = parse(source).expect_err(source);
+            assert!(err.message().contains("RETURN can only be used"), "{err}");
+        }
+    }
+
+    #[test]
+    fn queries_cannot_end_with_a_reading_clause() {
+        for (source, clause) in [
+            ("MATCH (n)", "MATCH"),
+            ("OPTIONAL MATCH (n)", "OPTIONAL MATCH"),
+            ("MATCH (n) WITH n", "WITH"),
+            ("UNWIND [1] AS x", "UNWIND"),
+            ("CALL { MATCH (n) } RETURN 1 AS x", "MATCH"),
+        ] {
+            let err = parse(source).expect_err(source);
+            assert!(
+                err.message()
+                    .contains(&format!("cannot end with {clause};")),
+                "{source}: {err}"
+            );
+        }
+        assert!(parse("MATCH (n) WHERE EXISTS { MATCH (n)-->() } DELETE n").is_ok());
+    }
+
+    #[test]
+    fn union_parts_must_end_with_return() {
+        let err = parse("CREATE (:A) UNION CREATE (:B)").expect_err("updating union");
+        assert!(err.message().contains("must end with RETURN"), "{err}");
+        assert!(parse("CREATE (:A) RETURN 1 AS x UNION RETURN 2 AS x").is_ok());
+    }
+
+    fn is_too_deep(source: &str) -> bool {
+        matches!(parse(source), Err(err) if err.message().contains("nested too deeply"))
+    }
+
+    #[test]
+    fn nesting_is_bounded() {
+        let lists = |depth: usize| format!("RETURN {}1{}", "[".repeat(depth), "]".repeat(depth));
+        // The clause, the projection and the innermost literal take a level
+        // each.
+        assert!(parse(&lists(MAX_DEPTH - 3)).is_ok());
+        assert!(is_too_deep(&lists(MAX_DEPTH - 2)));
+        assert!(is_too_deep(&lists(100_000)));
+        assert!(is_too_deep(&format!(
+            "RETURN {}true",
+            "NOT ".repeat(100_000)
+        )));
+    }
+
+    #[test]
+    fn chained_operators_count_toward_the_bound() {
+        let chain = |link: &str, links: usize| format!("RETURN 1{}", link.repeat(links));
+        for link in [
+            " + 1",
+            " * 1",
+            " ^ 1",
+            " OR true",
+            " XOR true",
+            " AND true",
+            " < 2",
+            " IN [1]",
+            "[0]",
+        ] {
+            assert!(parse(&chain(link, MAX_DEPTH / 2)).is_ok(), "{link}");
+            assert!(is_too_deep(&chain(link, MAX_DEPTH)), "{link}");
+        }
+        assert!(is_too_deep(&chain(" + 1", 100_000)));
+        // A chain inside nested lists adds to their depth.
+        let half = MAX_DEPTH / 2;
+        assert!(is_too_deep(&format!(
+            "RETURN {}1{}{}",
+            "[".repeat(half),
+            " + 1".repeat(half),
+            "]".repeat(half)
+        )));
     }
 
     #[test]

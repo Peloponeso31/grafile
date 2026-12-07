@@ -465,3 +465,24 @@ fn unique_constraints_compare_integers_and_floats_by_value() {
         .expect_err("existing equal values");
     assert_eq!(err.code(), grafile::ErrorCode::Constraint);
 }
+
+#[test]
+fn every_duplicate_key_filters_an_index_seek() {
+    let mut conn = connection();
+    conn.execute("CREATE INDEX item_p FOR (n:Item) ON (n.p)")
+        .expect("index");
+    conn.execute("CREATE (:Item {p: 0}), (:Item {p: 1})")
+        .expect("seed");
+    let plan = conn
+        .explain("MATCH (n:Item {p: 0, p: 1}) RETURN n")
+        .expect("explain");
+    assert!(!plan.contains("seek=-"), "{plan}");
+    assert_eq!(
+        query(&mut conn, "MATCH (n:Item {p: 0, p: 1}) RETURN count(n)"),
+        [["0"]]
+    );
+    assert_eq!(
+        query(&mut conn, "MATCH (n:Item {p: 1, p: 1}) RETURN count(n)"),
+        [["1"]]
+    );
+}

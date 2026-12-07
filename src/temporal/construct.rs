@@ -50,6 +50,43 @@ impl Field {
     }
 }
 
+/// Keys naming a whole temporal value to start from.
+const WHOLE_KEYS: [&str; 3] = ["date", "time", "datetime"];
+/// Calendar keys.
+const DATE_KEYS: [&str; 8] = [
+    "year",
+    "month",
+    "day",
+    "week",
+    "dayOfWeek",
+    "quarter",
+    "dayOfQuarter",
+    "ordinalDay",
+];
+/// Clock keys.
+const TIME_KEYS: [&str; 6] = [
+    "hour",
+    "minute",
+    "second",
+    "millisecond",
+    "microsecond",
+    "nanosecond",
+];
+/// The zone key.
+const ZONE_KEYS: [&str; 1] = ["timezone"];
+
+/// Fail on a key that none of `groups` holds, so a misspelled key (`yeer`)
+/// is reported rather than silently ignored.
+fn known_keys(fields: &[(String, Field)], groups: &[&[&str]]) -> Result<(), String> {
+    match fields
+        .iter()
+        .find(|(name, _)| !groups.iter().any(|keys| keys.contains(&name.as_str())))
+    {
+        Some((name, _)) => Err(format!("unknown component `{name}`")),
+        None => Ok(()),
+    }
+}
+
 fn find<'a>(fields: &'a [(String, Field)], key: &str) -> Option<&'a Field> {
     fields
         .iter()
@@ -276,12 +313,14 @@ fn whole_value(fields: &[(String, Field)]) -> Result<WholeValue, String> {
 
 /// Build a date from field map keys.
 pub fn date_from_fields(fields: &[(String, Field)]) -> Result<Date, String> {
+    known_keys(fields, &[&WHOLE_KEYS, &DATE_KEYS])?;
     let base = whole_value(fields)?.local.date();
     date_part(fields, base)
 }
 
 /// Build a local time from field map keys.
 pub fn localtime_from_fields(fields: &[(String, Field)]) -> Result<LocalTime, String> {
+    known_keys(fields, &[&WHOLE_KEYS, &TIME_KEYS])?;
     let base = whole_value(fields)?.local.time();
     time_part(fields, base)
 }
@@ -290,6 +329,7 @@ pub fn localtime_from_fields(fields: &[(String, Field)]) -> Result<LocalTime, St
 /// keeps the instant when the base carried an offset: the local time shifts
 /// by the offset difference (Neo4j's "select time with a timezone").
 pub fn time_from_fields(fields: &[(String, Field)]) -> Result<Time, String> {
+    known_keys(fields, &[&WHOLE_KEYS, &TIME_KEYS, &ZONE_KEYS])?;
     let base = whole_value(fields)?;
     let local = time_part(fields, base.local.time())?;
     let timezone = timezone_part(fields)?;
@@ -333,6 +373,7 @@ fn shift_time(local: LocalTime, old_offset: i32, new_offset: i32) -> (LocalTime,
 
 /// Build a local datetime from field map keys.
 pub fn localdatetime_from_fields(fields: &[(String, Field)]) -> Result<LocalDateTime, String> {
+    known_keys(fields, &[&WHOLE_KEYS, &DATE_KEYS, &TIME_KEYS])?;
     let base = whole_value(fields)?;
     let date = date_part(fields, base.local.date())?;
     let time = time_part(fields, base.local.time())?;
@@ -343,6 +384,7 @@ pub fn localdatetime_from_fields(fields: &[(String, Field)]) -> Result<LocalDate
 /// instant when the base carried an offset: the local datetime shifts by the
 /// offset difference.
 pub fn datetime_from_fields(fields: &[(String, Field)]) -> Result<DateTime, String> {
+    known_keys(fields, &[&WHOLE_KEYS, &DATE_KEYS, &TIME_KEYS, &ZONE_KEYS])?;
     let base = whole_value(fields)?;
     let date = date_part(fields, base.local.date())?;
     let time = time_part(fields, base.local.time())?;
@@ -651,6 +693,23 @@ mod tests {
         ]))
         .expect("date");
         assert_eq!(date.to_string(), "1817-01-08");
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        let typo = fields(&[("yeer", number(2020))]);
+        assert_eq!(
+            date_from_fields(&typo).expect_err("typo"),
+            "unknown component `yeer`"
+        );
+        let epoch = fields(&[("epochSeconds", number(1))]);
+        assert!(datetime_from_fields(&epoch).is_err());
+        let clock_on_date = fields(&[("year", number(2020)), ("hour", number(1))]);
+        assert!(date_from_fields(&clock_on_date).is_err());
+        let zone_on_local = fields(&[("hour", number(1)), ("timezone", text("+01:00"))]);
+        assert!(localtime_from_fields(&zone_on_local).is_err());
+        assert!(localdatetime_from_fields(&zone_on_local).is_err());
+        assert!(time_from_fields(&zone_on_local).is_ok());
     }
 
     #[test]

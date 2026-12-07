@@ -19,7 +19,9 @@ jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bun
 libc = "0.2.190"
 logos = "0.16.1"
 rayon = "1.12.0"
+recursive = "0.1.1"
 regex = "1.13.1"
+regex-syntax = "0.8.11"
 rust_decimal = { version = "1.43.0", default-features = false, features = ["std", "maths"] }
 rustyline = "18.0.1"
 ryu = "1.0.23"

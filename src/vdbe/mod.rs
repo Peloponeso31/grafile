@@ -22,7 +22,7 @@ use crate::matrix::Direction;
 use crate::planner::plan::AggFn;
 use crate::record::types::CypherType;
 use crate::record::{
-    Value, decimal_text, decimal_to_f64, decimal_to_int, first_difference,
+    MAX_VALUE_DEPTH, Value, decimal_text, decimal_to_f64, decimal_to_int, first_difference,
     float_to_rounded_decimal, numeric_type_cmp, parse_decimal, value_equals,
 };
 use crate::temporal::between;
@@ -525,12 +525,20 @@ pub enum Op {
         /// Elements in path order.
         elements: Vec<BuildPathPart>,
     },
-    /// Append a value to a list register (rebuilding the list).
+    /// Append a value to the list a comprehension builds in a cursor slot.
     ListPush {
-        /// List register, updated in place.
-        list: u32,
+        /// Cursor slot holding the list being built.
+        cursor: u32,
         /// Value register.
         value: u32,
+    },
+    /// Move the list built in a cursor slot into a register, leaving the
+    /// slot empty for the next build.
+    ListFinish {
+        /// Cursor slot holding the list being built.
+        cursor: u32,
+        /// Destination register.
+        dest: u32,
     },
     /// Open a variable-length expansion from a node.
     VarExpandOpen {
@@ -1078,6 +1086,7 @@ pub fn execute(db: &mut Database, program: &Program) -> Result<Vec<Vec<Value>>> 
         pc: 0,
         steps: 0,
         batch_rows: 0,
+        regex: RegexCache::default(),
     };
     executor.run()?;
     Ok(executor.results)
@@ -1088,6 +1097,8 @@ const MAX_STEPS: u64 = 10_000_000_000;
 
 enum Cursor {
     Empty,
+    /// A list under construction, grown in place.
+    List(Vec<Value>),
     Ids {
         ids: Vec<u64>,
         pos: usize,
@@ -1258,6 +1269,7 @@ struct Executor<'a> {
     steps: u64,
     /// Number of outer rows seen by `IN TRANSACTIONS` batch commits.
     batch_rows: u64,
+    regex: RegexCache,
 }
 
 impl<'a> Executor<'a> {
@@ -1493,6 +1505,7 @@ impl<'a> Executor<'a> {
                     *op,
                     &self.regs[*left as usize].as_value(),
                     &self.regs[*right as usize].as_value(),
+                    &mut self.regex,
                 )?;
                 self.regs[*dest as usize] = Reg::Value(result);
             }
@@ -1608,7 +1621,11 @@ impl<'a> Executor<'a> {
             Op::BuildList { dest, items } => {
                 let values: Vec<Value> = items
                     .iter()
-                    .map(|reg| self.reg_value(*reg))
+                    .map(|reg| {
+                        let value = self.reg_value(*reg)?;
+                        check_nesting(&value)?;
+                        Ok(value)
+                    })
                     .collect::<Result<_>>()?;
                 self.regs[*dest as usize] = Reg::Value(Value::List(values.into()));
             }
@@ -1759,10 +1776,9 @@ impl<'a> Executor<'a> {
             Op::BuildMap { dest, pairs } => {
                 let mut entries = Vec::with_capacity(pairs.len());
                 for (key, reg) in pairs {
-                    entries.push((
-                        std::sync::Arc::<str>::from(key.as_str()),
-                        self.reg_value(*reg)?,
-                    ));
+                    let value = self.reg_value(*reg)?;
+                    check_nesting(&value)?;
+                    entries.push((std::sync::Arc::<str>::from(key.as_str()), value));
                 }
                 self.regs[*dest as usize] = Reg::Value(Value::Map(entries.into()));
             }
@@ -1786,6 +1802,7 @@ impl<'a> Executor<'a> {
                     };
                     for (key, reg) in pairs {
                         let value = self.reg_value(*reg)?;
+                        check_nesting(&value)?;
                         match entries.iter_mut().find(|(name, _)| **name == **key) {
                             Some((_, slot)) => *slot = value,
                             None => entries.push((Arc::from(key.as_str()), value)),
@@ -2021,9 +2038,12 @@ impl<'a> Executor<'a> {
                     Cursor::Rows { rows, .. } => rows
                         .iter()
                         .map(|row| {
-                            row.first()
+                            let value = row
+                                .first()
                                 .map(Reg::to_value)
-                                .ok_or_else(|| Error::internal("CtxToList on an empty row"))
+                                .ok_or_else(|| Error::internal("CtxToList on an empty row"))?;
+                            check_nesting(&value)?;
+                            Ok(value)
                         })
                         .collect::<Result<Vec<Value>>>()?,
                     _ => return Err(Error::internal("CtxToList on a non-row cursor")),
@@ -2279,20 +2299,21 @@ impl<'a> Executor<'a> {
                 }
                 self.regs[*dest as usize] = Reg::Value(Value::List(items.into()));
             }
-            Op::ListPush { list, value } => {
+            Op::ListPush { cursor, value } => {
                 let value = self.reg_value(*value)?;
-                let items = match self.reg_value(*list)? {
-                    Value::List(items) => items,
-                    other => {
-                        return Err(Error::internal(format!(
-                            "ListPush on {}",
-                            other.type_name()
-                        )));
-                    }
-                };
-                let mut new_items = items.to_vec();
-                new_items.push(value);
-                self.regs[*list as usize] = Reg::Value(Value::List(new_items.into()));
+                check_nesting(&value)?;
+                match &mut self.cursors[*cursor as usize] {
+                    Cursor::List(items) => items.push(value),
+                    slot => *slot = Cursor::List(vec![value]),
+                }
+            }
+            Op::ListFinish { cursor, dest } => {
+                let items =
+                    match std::mem::replace(&mut self.cursors[*cursor as usize], Cursor::Empty) {
+                        Cursor::List(items) => items,
+                        _ => Vec::new(),
+                    };
+                self.regs[*dest as usize] = Reg::Value(Value::List(items.into()));
             }
             Op::UnwindInit { cursor, list } => {
                 let value = self.reg_value(*list)?;
@@ -3417,6 +3438,7 @@ impl Accumulator {
             }
             Self::Collect(items) => {
                 if !value.is_null() {
+                    check_nesting(&value)?;
                     items.push(value);
                 }
             }
@@ -3744,7 +3766,7 @@ pub const fn unary_code(op: UnaryOp) -> u8 {
     }
 }
 
-fn binary_op(op: u8, a: &Value, b: &Value) -> Result<Value> {
+fn binary_op(op: u8, a: &Value, b: &Value, regex: &mut RegexCache) -> Result<Value> {
     use binary_code as code;
     match op {
         code::CONCAT => match (a, b) {
@@ -3825,7 +3847,7 @@ fn binary_op(op: u8, a: &Value, b: &Value) -> Result<Value> {
         code::XOR => Ok(kleene_xor(a, b)),
         code::IN => Ok(in_list(a, b)),
         code::STARTS_WITH | code::ENDS_WITH | code::CONTAINS => Ok(string_predicate(op, a, b)),
-        code::REGEX => Ok(regex_match(a, b)),
+        code::REGEX => regex.matches(a, b),
         _ => Err(Error::internal("unknown binary operator code")),
     }
 }
@@ -3834,6 +3856,20 @@ fn binary_op(op: u8, a: &Value, b: &Value) -> Result<Value> {
 /// produced `None`.
 fn checked_int(result: Option<i64>) -> Result<Value> {
     result.map(Value::Int).ok_or_else(integer_overflow)
+}
+
+/// Fail when putting `element` into a list or map would nest the result
+/// deeper than [`MAX_VALUE_DEPTH`].
+fn check_nesting(element: &Value) -> Result<()> {
+    if element.nests_deeper_than(MAX_VALUE_DEPTH - 1) {
+        return Err(Error::new(
+            ErrorCode::Range,
+            format!(
+                "value is nested too deeply (more than {MAX_VALUE_DEPTH} levels of lists and maps)"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn integer_overflow() -> Error {
@@ -3981,11 +4017,13 @@ fn numeric_or_concat(a: &Value, b: &Value, ops: NumericOps) -> Result<Value> {
         }
         // A scalar concatenates onto a list on either side.
         (Value::List(x), other) => {
+            check_nesting(other)?;
             let mut items = x.to_vec();
             items.push(other.clone());
             return Ok(Value::List(items.into()));
         }
         (other, Value::List(y)) => {
+            check_nesting(other)?;
             let mut items = vec![other.clone()];
             items.extend(y.iter().cloned());
             return Ok(Value::List(items.into()));
@@ -4251,14 +4289,50 @@ fn string_predicate(op: u8, a: &Value, b: &Value) -> Value {
     }
 }
 
-fn regex_match(a: &Value, b: &Value) -> Value {
-    match (a, b) {
-        (Value::Text(text), Value::Text(pattern)) => match regex::Regex::new(pattern) {
-            Ok(regex) => Value::Bool(regex.is_match(text)),
-            Err(_) => Value::Null,
-        },
-        _ => Value::Null,
+/// The last pattern `=~` compiled, so a pattern that stays the same across
+/// rows compiles once per statement.
+#[derive(Default)]
+struct RegexCache {
+    last: Option<(Arc<str>, regex::Regex)>,
+}
+
+impl RegexCache {
+    /// `text =~ pattern`: whether the pattern matches the whole string, as in
+    /// Cypher (`'abc' =~ 'b'` is false). Anything but two strings yields null.
+    fn matches(&mut self, text: &Value, pattern: &Value) -> Result<Value> {
+        let (Value::Text(text), Value::Text(pattern)) = (text, pattern) else {
+            return Ok(Value::Null);
+        };
+        let regex = match &self.last {
+            Some((cached, regex)) if cached == pattern => regex,
+            _ => {
+                let regex = whole_string_regex(pattern)?;
+                &self.last.insert((Arc::clone(pattern), regex)).1
+            }
+        };
+        Ok(Value::Bool(regex.is_match(text)))
     }
+}
+
+/// Compile `pattern` so it only matches whole strings.
+///
+/// # Errors
+///
+/// Returns `ErrorCode::Range` when the pattern is not a valid regular
+/// expression.
+fn whole_string_regex(pattern: &str) -> Result<regex::Regex> {
+    let invalid = |reason: String| {
+        Error::new(
+            ErrorCode::Range,
+            format!("invalid regular expression `{pattern}`: {reason}"),
+        )
+    };
+    // The pattern is parsed on its own first: wrapped in a group, an
+    // unbalanced pattern such as `a)|(b` would come out balanced.
+    regex_syntax::ast::parse::Parser::new()
+        .parse(pattern)
+        .map_err(|error| invalid(error.kind().to_string()))?;
+    regex::Regex::new(&format!(r"\A(?:{pattern})\z")).map_err(|error| invalid(error.to_string()))
 }
 
 /// Convert entity values returned by functions into entity registers.
@@ -4640,8 +4714,9 @@ fn call_duration(args: &[Value]) -> Result<Value> {
     })
 }
 
-/// Construct a point from `{x, y, z?, srid?}` or
-/// `{longitude, latitude, height?, srid?}`.
+/// Construct a point from `{x, y, z?}` or `{longitude, latitude, height?}`,
+/// with an optional `srid` or `crs` (`cartesian`, `cartesian-3d`, `wgs-84`,
+/// `wgs-84-3d`) choosing the coordinate system.
 fn call_point(args: &[Value]) -> Result<Value> {
     let Some(Value::Map(entries)) = args.first() else {
         match args.first() {
@@ -4655,6 +4730,24 @@ fn call_point(args: &[Value]) -> Result<Value> {
         .any(|(_, value)| matches!(value, Value::Decimal(_)))
     {
         return Err(decimal_needs_float("point"));
+    }
+    const KEYS: [&str; 8] = [
+        "x",
+        "y",
+        "z",
+        "longitude",
+        "latitude",
+        "height",
+        "srid",
+        "crs",
+    ];
+    if let Some((key, _)) = entries
+        .iter()
+        .find(|(key, _)| !KEYS.contains(&key.as_ref()))
+    {
+        return Err(Error::type_error(format!(
+            "point(): unknown component `{key}`"
+        )));
     }
     let number = |key: &str| -> Option<f64> {
         entries
@@ -4677,6 +4770,31 @@ fn call_point(args: &[Value]) -> Result<Value> {
             ))),
         })
         .transpose()?;
+    let crs = entries
+        .iter()
+        .find(|(name, _)| name.as_ref() == "crs")
+        .map(|(_, value)| match value {
+            Value::Text(name) => match name.to_ascii_lowercase().as_str() {
+                "cartesian" => Ok(crate::temporal::point::CARTESIAN_2D),
+                "cartesian-3d" => Ok(crate::temporal::point::CARTESIAN_3D),
+                "wgs-84" => Ok(crate::temporal::point::WGS84_2D),
+                "wgs-84-3d" => Ok(crate::temporal::point::WGS84_3D),
+                _ => Err(Error::type_error(format!("point(): unknown crs `{name}`"))),
+            },
+            other => Err(Error::type_error(format!(
+                "point(): `crs` must be a string, got {}",
+                other.type_name()
+            ))),
+        })
+        .transpose()?;
+    let srid = match (srid, crs) {
+        (Some(_), Some(_)) => {
+            return Err(Error::type_error(
+                "point(): give either `srid` or `crs`, not both",
+            ));
+        }
+        (srid, crs) => srid.or(crs),
+    };
     let (x, y, z, default_srid) = match (number("x"), number("y")) {
         (Some(x), Some(y)) => {
             let z = number("z");
@@ -4704,10 +4822,15 @@ fn call_point(args: &[Value]) -> Result<Value> {
             }
         },
     };
-    let srid = srid.unwrap_or(default_srid);
-    Point::new(srid, x, y, z)
-        .map(Value::Point)
-        .ok_or_else(|| Error::type_error("point(): invalid srid or coordinates"))
+    let point = Point::new(srid.unwrap_or(default_srid), x, y, z)
+        .ok_or_else(|| Error::type_error("point(): invalid srid or coordinates"))?;
+    if point.is_geographic() && !(-90.0..=90.0).contains(&point.latitude()) {
+        return Err(Error::type_error(format!(
+            "point(): latitude {} is outside [-90, 90]",
+            point.latitude()
+        )));
+    }
+    Ok(Value::Point(point))
 }
 
 /// Which value `*.truncate` returns.
@@ -5121,9 +5244,13 @@ fn call_round(args: &[Value]) -> Result<Value> {
         return round_decimal(*decimal, precision, mode);
     }
     let value = number_argument("round", value)?;
-    let scale = 10f64.powi(precision);
-    let scaled = value * scale;
-    let rounded = match mode {
+    Ok(Value::Float(round_float(value, precision, mode)))
+}
+
+/// Round `value` to `precision` decimal places; a negative precision rounds
+/// to tens, hundreds and so on.
+fn round_float(value: f64, precision: i32, mode: RoundMode) -> f64 {
+    let round = |scaled: f64| match mode {
         RoundMode::HalfUp => scaled.round(),
         RoundMode::HalfDown if scaled.fract().abs() == 0.5 => scaled.trunc(),
         RoundMode::HalfDown => scaled.round(),
@@ -5133,13 +5260,37 @@ fn call_round(args: &[Value]) -> Result<Value> {
         RoundMode::Ceiling => scaled.ceil(),
         RoundMode::Floor => scaled.floor(),
     };
-    // Dividing by an exact power of ten keeps `round(1.25, 1)` at `1.3`
-    // rather than the `1.3000000000000003` a multiply by 0.1 would give.
-    Ok(Value::Float(if precision == 0 {
-        rounded
-    } else {
-        rounded / scale
-    }))
+    if value == 0.0 || !value.is_finite() {
+        return value;
+    }
+    if precision >= 0 {
+        let scale = 10f64.powi(precision);
+        let scaled = value * scale;
+        // Places past the float's resolution hold nothing to round.
+        if !scaled.is_finite() {
+            return value;
+        }
+        // Dividing by an exact power of ten keeps `round(1.25, 1)` at `1.3`
+        // rather than the `1.3000000000000003` a multiply by 0.1 would give.
+        return if precision == 0 {
+            round(scaled)
+        } else {
+            round(scaled) / scale
+        };
+    }
+    let unit = 10f64.powi(precision.checked_neg().unwrap_or(i32::MAX));
+    let scaled = value / unit;
+    if scaled == 0.0 {
+        // `value` is below the smallest fraction of a unit a float holds, so
+        // only the modes rounding away from zero reach a whole unit.
+        return match mode {
+            RoundMode::Up => unit.copysign(value),
+            RoundMode::Ceiling if value > 0.0 => unit,
+            RoundMode::Floor if value < 0.0 => -unit,
+            _ => 0.0,
+        };
+    }
+    round(scaled) * unit
 }
 
 /// A rounding mode of `round()`, by Neo4j's names.
@@ -5576,6 +5727,92 @@ mod tests {
         assert!(round_past_range(one, 40, RoundMode::Up).is_err());
         assert!(round_past_range(-one, 40, RoundMode::Floor).is_err());
         assert!(round_past_range(one, 29, RoundMode::Ceiling).is_err());
+    }
+
+    #[test]
+    fn rounding_floats_at_extreme_precisions() {
+        let half_up = |value: f64, precision: i32| round_float(value, precision, RoundMode::HalfUp);
+        assert_eq!(half_up(1.25, 1), 1.3);
+        assert_eq!(half_up(1234.5, -2), 1200.0);
+        assert_eq!(half_up(1e308, 10), 1e308);
+        assert_eq!(half_up(1.5, 400), 1.5);
+        assert_eq!(half_up(1.5, -400), 0.0);
+        assert_eq!(half_up(1.5, i32::MIN), 0.0);
+        assert!(half_up(f64::NAN, 2).is_nan());
+        assert_eq!(
+            round_float(1.5, -400, RoundMode::Up),
+            f64::INFINITY,
+            "10^400 is past the float range"
+        );
+        assert_eq!(round_float(-1.5, -10, RoundMode::Floor), -1e10);
+        assert_eq!(round_float(1.5, -10, RoundMode::Ceiling), 1e10);
+        assert_eq!(round_float(1.5, -10, RoundMode::Floor), 0.0);
+    }
+
+    #[test]
+    fn regex_matches_whole_strings() {
+        let mut cache = RegexCache::default();
+        let mut matches = |text: &str, pattern: &str| {
+            cache
+                .matches(&Value::Text(text.into()), &Value::Text(pattern.into()))
+                .expect("valid pattern")
+        };
+        assert_eq!(matches("abc", "b"), Value::Bool(false));
+        assert_eq!(matches("abc", "a.*"), Value::Bool(true));
+        assert_eq!(matches("ab", "a|ab"), Value::Bool(true));
+        assert_eq!(matches("ABC", "(?i)abc"), Value::Bool(true));
+        assert_eq!(
+            cache
+                .matches(&Value::Int(1), &Value::Text("1".into()))
+                .expect("null"),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn invalid_regex_is_an_error() {
+        for pattern in ["(", "a)|(b", "\\1"] {
+            let err = whole_string_regex(pattern).expect_err(pattern);
+            assert_eq!(err.code(), ErrorCode::Range, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn point_honours_crs_and_rejects_bad_maps() {
+        let point = |entries: &[(&str, Value)]| {
+            let map = entries
+                .iter()
+                .map(|(key, value)| (Arc::<str>::from(*key), value.clone()))
+                .collect::<Vec<_>>();
+            call_point(&[Value::Map(map.into())])
+        };
+        let srid = |result: Result<Value>| match result {
+            Ok(Value::Point(point)) => point.srid(),
+            other => panic!("expected a point, got {other:?}"),
+        };
+        let xy = [("x", Value::Int(1)), ("y", Value::Int(2))];
+        assert_eq!(srid(point(&xy)), crate::temporal::point::CARTESIAN_2D);
+        let with = |extra: (&str, Value)| {
+            let mut entries = xy.to_vec();
+            entries.push(extra);
+            point(&entries)
+        };
+        assert_eq!(
+            srid(with(("crs", Value::Text("WGS-84".into())))),
+            crate::temporal::point::WGS84_2D
+        );
+        assert!(with(("crs", Value::Text("mars".into()))).is_err());
+        assert!(with(("foo", Value::Int(3))).is_err());
+        assert!(
+            point(&[
+                ("x", Value::Int(1)),
+                ("y", Value::Int(2)),
+                ("srid", Value::Int(4326)),
+                ("crs", Value::Text("wgs-84".into())),
+            ])
+            .is_err()
+        );
+        assert!(point(&[("longitude", Value::Int(0)), ("latitude", Value::Int(91))]).is_err());
     }
 
     #[test]

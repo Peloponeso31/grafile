@@ -5,6 +5,8 @@
 //! core; `Project`, `Aggregate`, `Sort`, `Distinct`, `Skip`, `Limit` and
 //! `Unwind` shape result pipelines; write operators mutate the graph.
 
+use recursive::recursive;
+
 use crate::cypher::{Expr, RelDirection, SetItem};
 
 /// Aggregation functions supported by the v1 engine.
@@ -447,6 +449,7 @@ fn types_text(types: &Option<Vec<String>>) -> String {
 }
 
 /// Render a plan tree for `EXPLAIN` output.
+#[recursive]
 pub fn explain(plan: &Plan, indent: usize, out: &mut String) {
     let pad = "  ".repeat(indent);
     match plan {

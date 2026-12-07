@@ -230,3 +230,17 @@ fn local_times_in_a_dst_gap_move_past_it() {
         ]]
     );
 }
+
+#[test]
+fn unknown_map_keys_are_errors() {
+    let mut conn = connection();
+    for source in [
+        "RETURN date({yeer: 2020})",
+        "RETURN datetime({epochSeconds: 1})",
+        "RETURN localtime({hour: 1, timezone: '+01:00'})",
+    ] {
+        let err = conn.query(source, &Params::new()).expect_err(source);
+        assert_eq!(err.code(), grafile::ErrorCode::Type, "{source}");
+        assert!(err.message().contains("unknown component"), "{err}");
+    }
+}

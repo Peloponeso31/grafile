@@ -8,6 +8,7 @@
 //! the processed result.
 
 use hashbrown::HashMap;
+use recursive::recursive;
 
 use crate::cypher::{Expr, QuantifierKind, SetItem};
 use crate::error::{Error, Result};
@@ -36,6 +37,7 @@ struct Codegen {
 }
 
 /// Compile a prepared query into a VDBE program.
+#[recursive]
 pub fn compile(prepared: &Prepared) -> Result<Program> {
     let mut cg = Codegen {
         ops: Vec::new(),
@@ -145,6 +147,7 @@ impl Codegen {
     }
 
     #[allow(clippy::type_complexity)]
+    #[recursive]
     fn compile(
         &mut self,
         plan: &Plan,
@@ -1778,6 +1781,7 @@ impl Codegen {
         Ok(reg)
     }
 
+    #[recursive]
     fn compile_expr_into(&mut self, expr: &Expr, ctx: &Ctx, dest: u32) -> Result<()> {
         match expr {
             Expr::ExistsSubquery(_) | Expr::CountSubquery(_) => {
@@ -1831,10 +1835,7 @@ impl Codegen {
                     cursor,
                     list: list_reg,
                 });
-                self.emit(Op::BuildList {
-                    dest,
-                    items: Vec::new(),
-                });
+                let collected = self.alloc_cursor();
                 let element = self.alloc_reg();
                 let loop_start = self.ops.len() as u32;
                 let jump = self.emit(Op::UnwindNext {
@@ -1856,7 +1857,10 @@ impl Codegen {
                     Some(projection) => self.compile_expr(projection, &inner)?,
                     None => element,
                 };
-                self.emit(Op::ListPush { list: dest, value });
+                self.emit(Op::ListPush {
+                    cursor: collected,
+                    value,
+                });
                 if let Some(skip) = skip {
                     let target = self.ops.len() as u32;
                     self.patch(skip, target)?;
@@ -1864,6 +1868,10 @@ impl Codegen {
                 self.emit(Op::Goto { target: loop_start });
                 let end = self.ops.len() as u32;
                 self.patch(jump, end)?;
+                self.emit(Op::ListFinish {
+                    cursor: collected,
+                    dest,
+                });
             }
             Expr::Quantifier {
                 kind,
@@ -2149,6 +2157,7 @@ fn check_arity(name: &str, func_code: u8, count: usize) -> Result<()> {
 
 /// The value of a literal, or of a list or map built only from literals,
 /// exactly as `BuildList`/`BuildMap` would build it at runtime.
+#[recursive]
 fn constant_value(expr: &Expr) -> Option<Value> {
     match expr {
         Expr::Literal(value) => Some(value.clone()),

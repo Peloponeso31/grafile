@@ -464,3 +464,51 @@ fn float_to_string_matches_neo4j() {
         ]]
     );
 }
+
+#[test]
+fn regex_matches_whole_strings() {
+    let mut conn = connection();
+    seed(&mut conn);
+    let rows = query(
+        &mut conn,
+        "RETURN 'abc' =~ 'b', 'abc' =~ 'a.*', 'ab' =~ 'a|ab', null =~ 'a', 1 =~ '1'",
+    );
+    assert_eq!(rows, [["false", "true", "true", "null", "null"]]);
+    // One pattern for every row, then a pattern per row.
+    let rows = query(
+        &mut conn,
+        "MATCH (n:Person) \
+         RETURN n.name =~ '.*o.*', n.name =~ (left(n.name, 1) + '.*') ORDER BY n.name",
+    );
+    assert_eq!(
+        rows,
+        [["false", "true"], ["true", "true"], ["true", "true"]]
+    );
+    let err = conn
+        .query("RETURN 'x' =~ '('", &Params::new())
+        .expect_err("unclosed group");
+    assert_eq!(err.code(), grafile::ErrorCode::Range);
+    assert!(
+        err.message().contains("invalid regular expression"),
+        "{err}"
+    );
+}
+
+#[test]
+fn point_maps_take_a_crs_and_reject_unknown_keys() {
+    let mut conn = connection();
+    let rows = query(
+        &mut conn,
+        "RETURN point({x: 1, y: 2, crs: 'wgs-84'}).srid, \
+                point({x: 1, y: 2, z: 3, crs: 'cartesian-3d'}).crs",
+    );
+    assert_eq!(rows, [["4326", "cartesian-3d"]]);
+    for source in [
+        "RETURN point({x: 1, y: 2, foo: 3})",
+        "RETURN point({x: 1, y: 2, crs: 'mars'})",
+        "RETURN point({longitude: 0, latitude: 91})",
+    ] {
+        let err = conn.query(source, &Params::new()).expect_err(source);
+        assert_eq!(err.code(), grafile::ErrorCode::Type, "{source}");
+    }
+}

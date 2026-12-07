@@ -67,7 +67,39 @@ pub enum Value {
     Point(Point),
 }
 
+/// The deepest lists and maps may nest in a value a query builds (a flat
+/// list is one level). Comparing, encoding, formatting and dropping a value
+/// recurse once per level, so the bound keeps them, and any caller walking
+/// a returned value, within a small thread stack.
+pub const MAX_VALUE_DEPTH: usize = 250;
+
 impl Value {
+    /// Whether lists and maps nest more than `levels` deep in this value: a
+    /// scalar nests no levels and a flat list one. The walk stops at
+    /// `levels`, so it never recurses deeper.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use grafile::record::Value;
+    ///
+    /// let nested = Value::List(vec![Value::List(vec![Value::Int(1)].into())].into());
+    /// assert!(nested.nests_deeper_than(1));
+    /// assert!(!nested.nests_deeper_than(2));
+    /// ```
+    pub fn nests_deeper_than(&self, levels: usize) -> bool {
+        let Some(below) = levels.checked_sub(1) else {
+            return matches!(self, Self::List(_) | Self::Map(_));
+        };
+        match self {
+            Self::List(items) => items.iter().any(|item| item.nests_deeper_than(below)),
+            Self::Map(entries) => entries
+                .iter()
+                .any(|(_, value)| value.nests_deeper_than(below)),
+            _ => false,
+        }
+    }
+
     /// Human-readable type name used in error messages and `type()`.
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -1461,6 +1493,27 @@ mod tests {
         assert!(equality_key_ranges(&Value::Node(1)).is_empty());
         assert_eq!(equality_key_ranges(&Value::from("x")).len(), 1);
         assert_eq!(equality_key_ranges(&Value::Int(0)).len(), 4);
+    }
+
+    #[test]
+    fn nesting_counts_list_and_map_levels() {
+        let list = |items: Vec<Value>| Value::List(items.into());
+        let scalar = Value::Int(1);
+        let flat = list(vec![scalar.clone()]);
+        let in_map = Value::Map(vec![(Arc::<str>::from("k"), flat.clone())].into());
+        assert!(!scalar.nests_deeper_than(0));
+        assert!(list(Vec::new()).nests_deeper_than(0));
+        assert!(!list(Vec::new()).nests_deeper_than(1));
+        assert!(flat.nests_deeper_than(0));
+        assert!(!flat.nests_deeper_than(1));
+        assert!(in_map.nests_deeper_than(1));
+        assert!(!in_map.nests_deeper_than(2));
+        let mut deep = scalar;
+        for _ in 0..MAX_VALUE_DEPTH {
+            deep = list(vec![deep]);
+        }
+        assert!(!deep.nests_deeper_than(MAX_VALUE_DEPTH));
+        assert!(list(vec![deep]).nests_deeper_than(MAX_VALUE_DEPTH));
     }
 
     #[test]

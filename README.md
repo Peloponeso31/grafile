@@ -248,7 +248,7 @@ is deliberately not Lucene-compatible.
 | --- | --- |
 | Clauses | `MATCH`, `OPTIONAL MATCH`, `WHERE`, `RETURN`, `WITH`, `UNWIND`, `CREATE`, `MERGE` (`ON CREATE`/`ON MATCH`), `SET`, `REMOVE`, `DELETE`, `DETACH DELETE`, `FOREACH`, `UNION [ALL]`, `LOAD CSV`, `CALL { ... }` (unit, returning, correlated, `IN TRANSACTIONS`), `CALL ... YIELD ... WHERE`, `SHOW INDEXES`/`SHOW CONSTRAINTS`, `EXPLAIN` |
 | Patterns | directions, label expressions (`:A\|B`, `:A&B`, `:!A`), inline property maps, variable-length paths (`*1..3`), named paths, `shortestPath`, `allShortestPaths`, pattern predicates and comprehensions |
-| Expressions | parameters, list and map literals, map projections (`n{.name, .*}`), indexing and slicing, list comprehensions, `all`/`any`/`none`/`single`, `reduce`, `CASE`, `EXISTS { }` and `COUNT { }`, string predicates and `=~`, `\|\|` concatenation, `IS :: TYPE`, three-valued logic |
+| Expressions | parameters, list and map literals, map projections (`n{.name, .*}`), indexing and slicing, list comprehensions, `all`/`any`/`none`/`single`, `reduce`, `CASE`, `EXISTS { }` and `COUNT { }`, string predicates and `=~` (whole-string match), `\|\|` concatenation, `IS :: TYPE`, three-valued logic |
 | Aggregation | `count`, `sum`, `avg`, `min`, `max`, `collect`, `percentileCont`, `percentileDisc`, `stDev`, `stDevP`, with `DISTINCT` |
 | Functions | graph accessors (`elementId`), conversions including `toXOrNull` and `toXList`, `valueType`, `isEmpty`, `nullIf`, list, string (`btrim`, `trim(BOTH ... FROM ...)`) and math libraries, `randomUUID`, `coalesce`; unknown names suggest close matches |
 | Types | `date`, `time`, `localtime`, `datetime`, `localdatetime` (IANA zones), `duration`, `point` (cartesian and WGS-84) with ISO 8601 parsing, arithmetic, truncation and `distance()`; exact `decimal` (a grafile extension: `12.50m` literals, `toDecimal()`, 28 fractional digits with results rounded there, never mixed with floats implicitly) |
@@ -258,6 +258,12 @@ Unsupported features fail with a clear `Unsupported` error instead of a wrong
 answer: `PROFILE`, nested `CALL { }`, `db.schema.visualization()` and
 user-defined procedures. What is planned next is in
 [docs/roadmap.md](docs/roadmap.md).
+
+A query nests at most 250 levels deep: each bracket, function call,
+subquery and chained operator (`1 + 1 + 1` is two) takes one. Values built
+while it runs nest at most 250 lists and maps deep. Past either bound the
+query fails with an error rather than exhausting the thread stack, so a
+statement runs on a thread with a 256 KiB stack (512 KiB in debug builds).
 
 ## Embedding grafile
 

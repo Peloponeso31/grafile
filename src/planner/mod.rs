@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use hashlink::LinkedHashMap as FastMap;
+use recursive::recursive;
 
 use crate::cypher::{
     BinaryOp, Clause, Expr, LabelExpr, MatchClause, NodePattern, PatternPath, QuantifierKind,
@@ -97,6 +98,7 @@ struct PlannedPart {
 }
 
 /// Plan a parsed query with the given parameter values.
+#[recursive]
 pub fn plan_query(
     db: &mut Database,
     query: &Query,
@@ -162,6 +164,7 @@ impl<'a> Planner<'a> {
 
     /// Plan one query part on top of an initial scope; used by `EXISTS` and
     /// `CALL { ... }` subqueries, whose clauses see the enclosing variables.
+    #[recursive]
     fn plan_part_with(
         &mut self,
         clauses: &[Clause],
@@ -422,6 +425,7 @@ impl<'a> Planner<'a> {
 
     /// Plan one updating clause (`CREATE`, `MERGE`, `SET`, `REMOVE`,
     /// `DELETE`, `FOREACH`). Returns whether it writes to the database.
+    #[recursive]
     fn plan_updating_clause(
         &mut self,
         clause: &Clause,
@@ -590,6 +594,7 @@ impl<'a> Planner<'a> {
     /// Extract pattern expressions into hidden variables bound by wrapping
     /// plan nodes: pattern predicates become booleans, pattern
     /// comprehensions become lists.
+    #[recursive]
     fn extract_patterns(
         &mut self,
         expr: &mut Expr,
@@ -1550,17 +1555,20 @@ impl<'a> Planner<'a> {
         &self,
         node: &PlannedNode,
     ) -> Result<(Vec<String>, Option<IndexSeek>, Vec<(String, Value)>)> {
-        let residual = |skip: Option<u32>| -> Vec<(String, Value)> {
+        // `skip` is the position of the property the seek answers; a key
+        // written twice (`{p: 0, p: 1}`) keeps its other check.
+        let residual = |skip: Option<usize>| -> Vec<(String, Value)> {
             node.props
                 .iter()
-                .filter(|(_, key, _)| Some(*key) != skip)
-                .map(|(name, _, value)| (name.clone(), value.clone()))
+                .enumerate()
+                .filter(|(position, _)| Some(*position) != skip)
+                .map(|(_, (name, _, value))| (name.clone(), value.clone()))
                 .collect()
         };
-        for (_, key_id, value) in &node.props {
+        for (position, (_, key_id, value)) in node.props.iter().enumerate() {
             if let Some(index_id) = self.seek_index(node, *key_id) {
                 // List lookups return a superset, so lists keep their check.
-                let consumed = (!matches!(value, Value::List(_))).then_some(*key_id);
+                let consumed = (!matches!(value, Value::List(_))).then_some(position);
                 let seek = IndexSeek {
                     index_id,
                     key_id: *key_id,
@@ -2514,6 +2522,7 @@ fn push_down_equalities<'a>(
 }
 
 /// Flatten nested `AND`s into their operands.
+#[recursive]
 fn split_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expr {
         Expr::Binary {
@@ -2627,6 +2636,7 @@ fn positive_type_names(expr: &LabelExpr) -> Option<Vec<String>> {
     collect_positive_types(expr, &mut names).then_some(names)
 }
 
+#[recursive]
 fn collect_positive_types(expr: &LabelExpr, names: &mut Vec<String>) -> bool {
     match expr {
         LabelExpr::Label(label) => {
@@ -2700,6 +2710,7 @@ fn node_constraints(node: &PlannedNode, scanned: bool) -> Option<Expr> {
 /// Lower a label expression over a variable to a boolean expression built
 /// from single-label checks; `Op::HasLabel` tests node labels as well as
 /// relationship types.
+#[recursive]
 fn label_expr_filter(var: &str, expr: &LabelExpr) -> Expr {
     let check = |label: &String| Expr::LabelCheck {
         expr: Box::new(Expr::Variable(var.to_owned())),
@@ -2861,9 +2872,18 @@ fn undefined_variable(name: &str) -> Error {
     )
 }
 
-/// Validate that all variables in an expression are in scope.
+/// Validate an expression's operand kinds and that all its variables are
+/// in scope.
 fn validate_expr(expr: &Expr, scope: &FastMap<String, VarKind>) -> Result<()> {
+    // The kind check walks the whole tree itself; running it again at every
+    // level below would cost time cubic in the depth of operator chains.
     check_expr_kinds(expr, scope)?;
+    validate_variables(expr, scope)
+}
+
+/// Validate that all variables in an expression are in scope.
+#[recursive]
+fn validate_variables(expr: &Expr, scope: &FastMap<String, VarKind>) -> Result<()> {
     match expr {
         Expr::Variable(name) => {
             if scope.contains_key(name) {
@@ -2873,18 +2893,18 @@ fn validate_expr(expr: &Expr, scope: &FastMap<String, VarKind>) -> Result<()> {
             }
         }
         Expr::Literal(_) | Expr::Parameter(_) => Ok(()),
-        Expr::Property { base, .. } => validate_expr(base, scope),
+        Expr::Property { base, .. } => validate_variables(base, scope),
         Expr::Subscript { base, index } => {
-            validate_expr(base, scope)?;
-            validate_expr(index, scope)
+            validate_variables(base, scope)?;
+            validate_variables(index, scope)
         }
         Expr::Slice { base, lower, upper } => {
-            validate_expr(base, scope)?;
+            validate_variables(base, scope)?;
             if let Some(lower) = lower {
-                validate_expr(lower, scope)?;
+                validate_variables(lower, scope)?;
             }
             if let Some(upper) = upper {
-                validate_expr(upper, scope)?;
+                validate_variables(upper, scope)?;
             }
             Ok(())
         }
@@ -2894,14 +2914,14 @@ fn validate_expr(expr: &Expr, scope: &FastMap<String, VarKind>) -> Result<()> {
             predicate,
             projection,
         } => {
-            validate_expr(list, scope)?;
+            validate_variables(list, scope)?;
             let mut inner = scope.clone();
             inner.insert(var.clone(), VarKind::Value);
             if let Some(predicate) = predicate {
-                validate_expr(predicate, &inner)?;
+                validate_variables(predicate, &inner)?;
             }
             if let Some(projection) = projection {
-                validate_expr(projection, &inner)?;
+                validate_variables(projection, &inner)?;
             }
             Ok(())
         }
@@ -2911,10 +2931,10 @@ fn validate_expr(expr: &Expr, scope: &FastMap<String, VarKind>) -> Result<()> {
             predicate,
             ..
         } => {
-            validate_expr(list, scope)?;
+            validate_variables(list, scope)?;
             let mut inner = scope.clone();
             inner.insert(var.clone(), VarKind::Value);
-            validate_expr(predicate, &inner)
+            validate_variables(predicate, &inner)
         }
         Expr::Reduce {
             accumulator,
@@ -2923,12 +2943,12 @@ fn validate_expr(expr: &Expr, scope: &FastMap<String, VarKind>) -> Result<()> {
             list,
             expression,
         } => {
-            validate_expr(init, scope)?;
-            validate_expr(list, scope)?;
+            validate_variables(init, scope)?;
+            validate_variables(list, scope)?;
             let mut inner = scope.clone();
             inner.insert(var.clone(), VarKind::Value);
             inner.insert(accumulator.clone(), VarKind::Value);
-            validate_expr(expression, &inner)
+            validate_variables(expression, &inner)
         }
         Expr::Pattern(_) | Expr::PatternComprehension { .. } => Err(Error::syntax(
             "pattern expressions are only allowed in predicates",
@@ -2936,33 +2956,33 @@ fn validate_expr(expr: &Expr, scope: &FastMap<String, VarKind>) -> Result<()> {
         // Rewritten into a pattern predicate before validation; a survivor
         // is boolean by construction.
         Expr::ExistsSubquery(_) | Expr::CountSubquery(_) => Ok(()),
-        Expr::Unary { expr, .. } => validate_expr(expr, scope),
+        Expr::Unary { expr, .. } => validate_variables(expr, scope),
         Expr::Binary { left, right, .. } => {
-            validate_expr(left, scope)?;
-            validate_expr(right, scope)
+            validate_variables(left, scope)?;
+            validate_variables(right, scope)
         }
         Expr::Function { args, .. } => {
             for arg in args {
-                validate_expr(arg, scope)?;
+                validate_variables(arg, scope)?;
             }
             Ok(())
         }
         Expr::List(items) => {
             for item in items {
-                validate_expr(item, scope)?;
+                validate_variables(item, scope)?;
             }
             Ok(())
         }
         Expr::Map(entries) => {
             for (_, value) in entries {
-                validate_expr(value, scope)?;
+                validate_variables(value, scope)?;
             }
             Ok(())
         }
         Expr::MapProjection { base, entries, .. } => {
-            validate_expr(base, scope)?;
+            validate_variables(base, scope)?;
             for (_, value) in entries {
-                validate_expr(value, scope)?;
+                validate_variables(value, scope)?;
             }
             Ok(())
         }
@@ -2972,20 +2992,20 @@ fn validate_expr(expr: &Expr, scope: &FastMap<String, VarKind>) -> Result<()> {
             default,
         } => {
             if let Some(subject) = subject {
-                validate_expr(subject, scope)?;
+                validate_variables(subject, scope)?;
             }
             for (when, then) in alternatives {
-                validate_expr(when, scope)?;
-                validate_expr(then, scope)?;
+                validate_variables(when, scope)?;
+                validate_variables(then, scope)?;
             }
             if let Some(default) = default {
-                validate_expr(default, scope)?;
+                validate_variables(default, scope)?;
             }
             Ok(())
         }
         Expr::IsNull { expr, .. }
         | Expr::TypeCheck { expr, .. }
-        | Expr::LabelCheck { expr, .. } => validate_expr(expr, scope),
+        | Expr::LabelCheck { expr, .. } => validate_variables(expr, scope),
     }
 }
 
@@ -3043,6 +3063,7 @@ fn static_kind(expr: &Expr, scope: &FastMap<String, VarKind>) -> Option<Kind> {
 
 /// [`static_kind`] with an optional overlay of locally bound kinds (for
 /// example the element kind of a comprehension's source list).
+#[recursive]
 fn static_kind_with(
     expr: &Expr,
     scope: &FastMap<String, VarKind>,
@@ -3234,6 +3255,7 @@ fn list_element_kind(
     }
 }
 
+#[recursive]
 fn check_expr_kinds_with(
     expr: &Expr,
     scope: &FastMap<String, VarKind>,
@@ -3487,6 +3509,7 @@ fn alias_kind(expr: &Expr, scope: &FastMap<String, VarKind>) -> VarKind {
     }
 }
 
+#[recursive]
 fn default_name(expr: &Expr) -> String {
     match expr {
         Expr::Variable(name) => name.clone(),
@@ -3959,6 +3982,7 @@ fn check_path_conflicts(path: &PatternPath) -> Result<()> {
 /// Whether an expression is a constant, a variable or a chain of property
 /// accesses, i.e. something that can appear next to an aggregation without
 /// changing the grouping.
+#[recursive]
 fn is_atom_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Variable(_) | Expr::Literal(_) | Expr::Parameter(_) => true,
@@ -3981,6 +4005,7 @@ fn validate_projection_limit(expr: &Expr, what: &str) -> Result<()> {
 
 /// Rewrite an expression top-down; `f` may replace a subexpression and stop
 /// the descent by returning `Some`.
+#[recursive]
 fn rewrite_expr(expr: &Expr, f: &mut dyn FnMut(&Expr) -> Result<Option<Expr>>) -> Result<Expr> {
     if let Some(replacement) = f(expr)? {
         return Ok(replacement);
@@ -4203,6 +4228,7 @@ fn check_predicate_kind(expr: &Expr, scope: &FastMap<String, VarKind>) -> Result
 /// expression itself (comprehension, quantifier, `reduce` and pattern
 /// binders) nor the name of a grouping key or aggregation output.
 fn has_free_variable(expr: &Expr, groups: &[(Expr, String)], aggs: &[AggItem]) -> bool {
+    #[recursive]
     fn walk(
         expr: &Expr,
         bound: &mut Vec<String>,
@@ -4325,6 +4351,7 @@ fn hoist_groups(
     hoist_walk(expr, groups, aggs, scope, &[])
 }
 
+#[recursive]
 fn hoist_walk(
     expr: &Expr,
     groups: &mut Vec<(Expr, String)>,
@@ -4591,6 +4618,7 @@ fn pattern_variables(path: &PatternPath, names: &mut Vec<String>) {
 
 /// Whether an aggregation appears inside a comprehension body, quantifier
 /// predicate or `reduce` expression, where openCypher forbids it.
+#[recursive]
 fn has_aggregation_inside_comprehension(expr: &Expr) -> bool {
     match expr {
         Expr::PatternComprehension {
@@ -4770,6 +4798,7 @@ fn for_each_child(expr: &Expr, mut f: &mut dyn FnMut(&Expr)) {
 }
 
 /// Whether any subexpression satisfies `pred` (including `expr` itself).
+#[recursive]
 fn any_subexpr(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
     if pred(expr) {
         return true;
@@ -4841,6 +4870,7 @@ fn substitute_query(query: &Query, params: &HashMap<String, Value>) -> Result<Qu
     Ok(out)
 }
 
+#[recursive]
 fn substitute_clause(clause: &mut Clause, params: &HashMap<String, Value>) -> Result<()> {
     match clause {
         Clause::Match(matched) => {
@@ -5010,6 +5040,7 @@ fn substitute_pattern(path: &mut PatternPath, params: &HashMap<String, Value>) -
     Ok(())
 }
 
+#[recursive]
 fn substitute_expr(expr: &mut Expr, params: &HashMap<String, Value>) -> Result<()> {
     match expr {
         Expr::ExistsSubquery(part) | Expr::CountSubquery(part) => {
