@@ -107,6 +107,8 @@ pub const GRAFILE_DATETIME: c_int = 14;
 pub const GRAFILE_DURATION: c_int = 15;
 /// Column kind: point, exposed as a JSON object.
 pub const GRAFILE_POINT: c_int = 16;
+/// Column kind: exact decimal, exposed as text (`"12.50"`).
+pub const GRAFILE_DECIMAL: c_int = 17;
 
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
 
@@ -299,6 +301,7 @@ fn kind_of(value: &Value) -> c_int {
         Value::Bool(_) => GRAFILE_BOOL,
         Value::Int(_) => GRAFILE_INT,
         Value::Float(_) => GRAFILE_FLOAT,
+        Value::Decimal(_) => GRAFILE_DECIMAL,
         Value::Text(_) => GRAFILE_TEXT,
         Value::Bytes(_) => GRAFILE_BLOB,
         Value::List(_) => GRAFILE_LIST,
@@ -1127,24 +1130,27 @@ pub unsafe extern "C" fn grafile_column_text(
         return std::ptr::null();
     };
     let inner = stmt.inner.clone();
-    match current_value(stmt, index) {
-        Some(Value::Text(text)) => match CString::new(text.as_bytes()) {
-            Ok(cstring) => {
-                stmt.scratch.push(cstring);
-                stmt.scratch.last().expect("just pushed").as_ptr()
-            }
-            Err(_) => {
-                set_error(&inner, GRAFILE_MISMATCH, "text contains a NUL byte");
-                std::ptr::null()
-            }
-        },
-        Some(Value::Null) | None => std::ptr::null(),
+    let text = match current_value(stmt, index) {
+        Some(Value::Text(text)) => CString::new(text.as_bytes()),
+        // Decimal text never contains NUL, so this conversion cannot fail.
+        Some(Value::Decimal(decimal)) => CString::new(grafile::record::decimal_text(*decimal)),
+        Some(Value::Null) | None => return std::ptr::null(),
         Some(other) => {
             set_error(
                 &inner,
                 GRAFILE_MISMATCH,
                 &format!("column is {}, not text", other.type_name()),
             );
+            return std::ptr::null();
+        }
+    };
+    match text {
+        Ok(cstring) => {
+            stmt.scratch.push(cstring);
+            stmt.scratch.last().expect("just pushed").as_ptr()
+        }
+        Err(_) => {
+            set_error(&inner, GRAFILE_MISMATCH, "text contains a NUL byte");
             std::ptr::null()
         }
     }
@@ -1695,6 +1701,45 @@ mod tests {
                 GRAFILE_POINT
             ]
         );
+        unsafe { grafile_finalize(stmt) };
+    }
+
+    #[test]
+    fn decimals_read_as_exact_text() {
+        let db = TestDb::new("decimal.db");
+        let stmt = db.prepare("RETURN 12.50m AS amount");
+        assert_eq!(unsafe { grafile_step(stmt) }, GRAFILE_ROW);
+        assert_eq!(unsafe { grafile_column_kind(stmt, 0) }, GRAFILE_DECIMAL);
+        let text = unsafe { CStr::from_ptr(grafile_column_text(stmt, 0)) };
+        assert_eq!(text.to_str().expect("utf8"), "12.50");
+        let mut out = 0.0;
+        assert_eq!(
+            unsafe { grafile_column_double(stmt, 0, &mut out) },
+            GRAFILE_MISMATCH
+        );
+        unsafe { grafile_finalize(stmt) };
+
+        // JSON keeps the scale as a string; parameters bind through text.
+        let json = db.query_json("RETURN [1.50m, 2] AS amounts");
+        assert_eq!(json, r#"[{"amounts":["1.50",2]}]"#);
+        let stmt = db.prepare("RETURN toDecimal($amount) * 2 AS doubled");
+        let params = CString::new(r#"{"amount": "19.99"}"#).expect("cstring");
+        assert_eq!(
+            unsafe { grafile_bind_params_json(stmt, params.as_ptr()) },
+            GRAFILE_OK
+        );
+        assert_eq!(unsafe { grafile_step(stmt) }, GRAFILE_ROW);
+        let mut column: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { grafile_column_json(stmt, 0, &mut column) },
+            GRAFILE_OK
+        );
+        let text = unsafe { CStr::from_ptr(column) }
+            .to_str()
+            .expect("utf8")
+            .to_owned();
+        unsafe { grafile_free(column as *mut c_void) };
+        assert_eq!(text, r#""39.98""#);
         unsafe { grafile_finalize(stmt) };
     }
 }

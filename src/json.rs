@@ -87,6 +87,9 @@ pub fn value_json(
                 options.literal("null")
             }
         }
+        // A JSON number would be read back as a float by most clients, so
+        // decimals travel as text to stay exact.
+        Value::Decimal(value) => options.string(&escape_json(&crate::record::decimal_text(*value))),
         Value::Text(text) => options.string(&escape_json(text)),
         Value::Bytes(bytes) => options.string(&escape_json(&format!("0x{}", hex(bytes)))),
         Value::List(items) => {

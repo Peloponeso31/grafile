@@ -168,6 +168,13 @@ classes overlap.
 as ISO 8601 text in both the text and JSON accessors; points render as
 `{"srid", "x", "y"[, "z"]}` objects in JSON.
 
+`GRAFILE_DECIMAL` (17) is an exact decimal (`12.50m` in Cypher). Read it
+with `grafile_column_text`, which returns its exact text with the scale kept
+(`"12.50"`); JSON renders it as the same string. `grafile_column_double`
+refuses it with `GRAFILE_MISMATCH`, since a double would not be exact. JSON
+parameters have no decimal form: pass the amount as a string and convert it
+in the query, as in `toDecimal($amount)`.
+
 ### JSON conventions
 
 - **Parameters in**: one JSON object mapping names to values

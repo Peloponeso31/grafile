@@ -1146,6 +1146,7 @@ fn quote_literal(value: &Value) -> String {
         Value::Null => "NULL".to_owned(),
         Value::Bool(value) => value.to_string(),
         Value::Int(_) | Value::Float(_) => format_value(value),
+        Value::Decimal(_) => format!("{}m", format_value(value)),
         Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
         Value::Bytes(bytes) => format!("x'{}'", hex(bytes)),
         Value::List(items) => {

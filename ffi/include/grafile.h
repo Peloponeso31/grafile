@@ -60,6 +60,14 @@ extern "C" {
 #define GRAFILE_MAP    7
 #define GRAFILE_NODE   8
 #define GRAFILE_EDGE   9
+#define GRAFILE_DATE          10
+#define GRAFILE_LOCALTIME     11
+#define GRAFILE_TIME          12
+#define GRAFILE_LOCALDATETIME 13
+#define GRAFILE_DATETIME      14
+#define GRAFILE_DURATION      15
+#define GRAFILE_POINT         16
+#define GRAFILE_DECIMAL       17  /* exact decimal; read with grafile_column_text() */
 
 typedef struct GrafileDb GrafileDb;
 typedef struct GrafileStmt GrafileStmt;

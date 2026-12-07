@@ -144,6 +144,48 @@ fn script_errors_name_the_failing_statement() {
 }
 
 #[test]
+fn decimals_render_exactly_in_every_mode() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("decimal.db");
+    let db = db.to_str().expect("path");
+    let script = |mode: &str| {
+        format!(".mode {mode}\nRETURN 1.50m AS a, [-0.5m, 2] AS b, {{c: 10m}} AS m;\n")
+    };
+    let expected = [
+        // Quote mode writes literals that read back as the same decimals.
+        ("quote", "1.50m,[-0.5m, 2],{c: 10m}"),
+        ("json", r#"{"a":"1.50","b":["-0.5",2],"m":{"c":"10"}}"#),
+        ("csv", r#"1.50,"[-0.5, 2]",{c: 10}"#),
+    ];
+    for (mode, line) in expected {
+        let output = run(&[db], Some(&script(mode)));
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(
+            stdout(&output).contains(line),
+            "{mode}: {}",
+            stdout(&output)
+        );
+    }
+    let output = run(
+        &[
+            db,
+            "--param",
+            "x=1.50m",
+            "-c",
+            "RETURN valueType($x) AS t, $x * 2 AS y",
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("DECIMAL NOT NULL"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(stdout(&output).contains("3.00"), "{}", stdout(&output));
+}
+
+#[test]
 fn piped_input_is_executed_and_ansi_free() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("piped.db");

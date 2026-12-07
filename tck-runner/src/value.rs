@@ -131,6 +131,8 @@ pub fn normalize(db: &mut Database, value: &Value) -> Result<Actual, String> {
         Value::Bool(inner) => Ok(Actual::Bool(*inner)),
         Value::Int(inner) => Ok(Actual::Int(*inner)),
         Value::Float(inner) => Ok(Actual::Float(*inner)),
+        // A grafile extension the TCK never produces.
+        Value::Decimal(inner) => Ok(Actual::Text(inner.to_string())),
         Value::Text(inner) => Ok(Actual::Text(inner.to_string())),
         Value::Bytes(inner) => Ok(Actual::Bytes(inner.to_vec())),
         Value::List(items) => {
