@@ -27,8 +27,6 @@ pub struct Instant {
     pub offset: Option<i32>,
 }
 
-const NANOS_PER_DAY: i128 = 86_400_000_000_000;
-
 impl Instant {
     /// Normalize a temporal engine value; `None` for non-temporal values.
     pub fn from_parts(
@@ -61,6 +59,21 @@ impl Instant {
     /// Nanoseconds since the epoch.
     fn instant_nanos(&self) -> i128 {
         self.local.epoch_nanos() - self.resolved_offset() as i128 * 1_000_000_000
+    }
+
+    /// This value's instant on the wall clock of `reference`'s zone or
+    /// offset; its own civil datetime when `reference` has neither.
+    fn local_in_zone_of(&self, reference: &Self) -> Option<LocalDateTime> {
+        let instant = self.instant_nanos();
+        let seconds = i64::try_from(instant.div_euclid(1_000_000_000)).ok()?;
+        let nanos = instant.rem_euclid(1_000_000_000) as i32;
+        let offset = match (&reference.zone, reference.offset) {
+            (Some(zone), _) => crate::temporal::zone::offset_at_instant(zone, seconds, nanos)
+                .unwrap_or_else(|_| reference.resolved_offset()),
+            (None, Some(offset)) => offset,
+            (None, None) => return Some(self.local),
+        };
+        LocalDateTime::from_epoch(seconds.checked_add(i64::from(offset))?, i64::from(nanos))
     }
 
     /// Give this value the zone/offset of the other side when only the
@@ -112,60 +125,70 @@ fn prepare(from: &Instant, to: &Instant) -> (Instant, Instant) {
     to.inherit_date(&from);
     (from, to)
 }
-/// Whole months between two values: the calendar-month difference, walked
-/// back when `from` plus that many months would overshoot `to`.
-fn months_between(from: &Instant, to: &Instant) -> i64 {
-    let (from_date, to_date) = (from.local.date(), to.local.date());
-    let months = (to_date.year() - from_date.year()) * 12
-        + (to_date.month() as i64 - from_date.month() as i64);
-    let Some(intermediate_date) = from_date.add_months(months) else {
-        return months;
-    };
-    let intermediate = Instant {
-        local: LocalDateTime::new(intermediate_date, from.local.time()),
-        has_date: true,
-        zone: from.zone.clone(),
-        offset: from.offset,
-    };
-    let overshot = match months.cmp(&0) {
-        std::cmp::Ordering::Greater => intermediate.instant_nanos() > to.instant_nanos(),
-        std::cmp::Ordering::Less => intermediate.instant_nanos() < to.instant_nanos(),
-        std::cmp::Ordering::Equal => false,
-    };
-    if overshot {
-        months - months.signum()
-    } else {
-        months
+/// A span counted in whole calendar units on the local time line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CalendarUnit {
+    Months,
+    Days,
+}
+
+/// Whole `unit`s from `from` to `to` on the local time line, like Java's
+/// `LocalDateTime.until`: the end date steps back a day while its time of
+/// day has not reached the start's (forward for negative spans), so noon to
+/// noon is one day even across a daylight saving change.
+fn local_until(from: LocalDateTime, to: LocalDateTime, unit: CalendarUnit) -> i64 {
+    let start = from.date().days();
+    let mut end = to.date().days();
+    if end > start && to.time() < from.time() {
+        end -= 1;
+    } else if end < start && to.time() > from.time() {
+        end += 1;
+    }
+    match unit {
+        CalendarUnit::Days => end - start,
+        CalendarUnit::Months => {
+            // Months and days packed so that one subtraction compares both;
+            // division truncates toward zero, dropping a partial month.
+            let packed = |days: i64| {
+                let date = Date::from_days(days);
+                (date.year() * 12 + date.month() as i64) * 32 + date.day() as i64
+            };
+            (packed(end) - packed(start)) / 32
+        }
     }
 }
 
-/// Split a nanosecond difference into (whole days, seconds, nanoseconds),
-/// truncating toward zero like Neo4j.
-fn split_difference(nanos: i128) -> Option<Duration> {
-    let days = nanos / NANOS_PER_DAY;
-    let rest = nanos % NANOS_PER_DAY;
-    let seconds = rest / 1_000_000_000;
-    let sub = (rest % 1_000_000_000) as i64;
-    Duration::new(
-        0,
-        i64::try_from(days).ok()?,
-        i64::try_from(seconds).ok()?,
-        sub,
-    )
+/// Whole months and then whole days from `from` to `to`, counted on the wall
+/// clock of `from`'s zone, with `from`'s civil datetime advanced by both.
+/// Values without a date have neither (Neo4j counts only their time).
+fn calendar_span(from: &Instant, to: &Instant) -> Option<(i64, i64, LocalDateTime)> {
+    if !(from.has_date && to.has_date) {
+        return Some((0, 0, from.local));
+    }
+    let end = to.local_in_zone_of(from)?;
+    let months = local_until(from.local, end, CalendarUnit::Months);
+    let shifted = LocalDateTime::new(from.local.date().add_months(months)?, from.local.time());
+    let days = local_until(shifted, end, CalendarUnit::Days);
+    let shifted = LocalDateTime::new(shifted.date().add_days(days)?, shifted.time());
+    Some((months, days, shifted))
 }
 
-/// `duration.inMonths(from, to)`: whole months, dates only.
+/// `duration.inMonths(from, to)`: whole months on the local time line.
 pub fn in_months(from: &Instant, to: &Instant) -> Option<Duration> {
     let (from, to) = prepare(from, to);
-    Duration::new(months_between(&from, &to), 0, 0, 0)
+    let (months, ..) = calendar_span(&from, &to)?;
+    Duration::new(months, 0, 0, 0)
 }
 
-/// `duration.inDays(from, to)`: whole days of the instant difference,
-/// truncated toward zero.
+/// `duration.inDays(from, to)`: whole days on the local time line, so a
+/// daylight saving change does not cost a day.
 pub fn in_days(from: &Instant, to: &Instant) -> Option<Duration> {
     let (from, to) = prepare(from, to);
-    let days = (to.instant_nanos() - from.instant_nanos()) / NANOS_PER_DAY;
-    Duration::new(0, i64::try_from(days).ok()?, 0, 0)
+    if !(from.has_date && to.has_date) {
+        return Duration::new(0, 0, 0, 0);
+    }
+    let days = local_until(from.local, to.local_in_zone_of(&from)?, CalendarUnit::Days);
+    Duration::new(0, days, 0, 0)
 }
 
 /// `duration.inSeconds(from, to)`: the exact instant difference, with no
@@ -178,21 +201,21 @@ pub fn in_seconds(from: &Instant, to: &Instant) -> Option<Duration> {
     Duration::new(0, 0, i64::try_from(seconds).ok()?, sub)
 }
 
-/// `duration.between(from, to)`: whole months, then whole days, then the
-/// remaining time.
+/// `duration.between(from, to)`: whole months, then whole days, both on the
+/// local time line, then the exact time that remains.
 pub fn between(from: &Instant, to: &Instant) -> Option<Duration> {
     let (from, to) = prepare(from, to);
-    let months = months_between(&from, &to);
-    let intermediate_date = from.local.date().add_months(months)?;
-    let intermediate = Instant {
-        local: LocalDateTime::new(intermediate_date, from.local.time()),
+    let (months, days, local) = calendar_span(&from, &to)?;
+    let shifted = Instant {
+        local,
         has_date: true,
         zone: from.zone.clone(),
         offset: from.offset,
     };
-    let remainder = to.instant_nanos() - intermediate.instant_nanos();
-    let rest = split_difference(remainder)?;
-    Duration::new(months, rest.days(), rest.seconds(), rest.nanos() as i64)
+    let remainder = to.instant_nanos() - shifted.instant_nanos();
+    let seconds = i64::try_from(remainder / 1_000_000_000).ok()?;
+    let nanos = (remainder % 1_000_000_000) as i64;
+    Duration::new(months, days, seconds, nanos)
 }
 
 /// `duration.inSeconds` of two datetimes sharing a named zone, resolving the
@@ -337,5 +360,35 @@ mod tests {
             in_seconds(&from, &to).expect("seconds").to_string(),
             "PT25H"
         );
+    }
+
+    #[test]
+    fn local_until_counts_only_complete_units() {
+        let at = |text: &str| text.parse::<LocalDateTime>().expect(text);
+        let cases = [
+            // The last day is incomplete until the start's time of day.
+            ("2020-01-01T12:00", "2020-01-02T11:59", 0, 0),
+            ("2020-01-01T12:00", "2020-01-02T12:00", 1, 0),
+            ("2020-01-02T11:59", "2020-01-01T12:00", 0, 0),
+            ("2020-01-02T12:00", "2020-01-01T12:00", -1, 0),
+            // Months truncate toward zero and end-of-month days count.
+            ("2020-01-31T00:00", "2020-02-29T00:00", 29, 0),
+            ("2020-01-31T00:00", "2020-03-31T00:00", 60, 2),
+            ("2020-01-31T12:00", "2020-03-31T11:00", 59, 1),
+            ("2020-03-31T00:00", "2020-01-31T00:00", -60, -2),
+            ("2020-03-30T00:00", "2020-01-31T00:00", -59, -1),
+        ];
+        for (from, to, days, months) in cases {
+            assert_eq!(
+                local_until(at(from), at(to), CalendarUnit::Days),
+                days,
+                "days {from} -> {to}"
+            );
+            assert_eq!(
+                local_until(at(from), at(to), CalendarUnit::Months),
+                months,
+                "months {from} -> {to}"
+            );
+        }
     }
 }

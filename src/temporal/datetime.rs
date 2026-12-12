@@ -589,7 +589,14 @@ fn parse_datetime(text: &str) -> Result<DateTime, String> {
     // A named zone without an explicit offset takes its offset from the
     // zone rules for that civil datetime (historical LMT offsets included).
     let (local, offset) = match (offset, &zone) {
-        (Some(offset), _) => (local, offset),
+        (Some(offset), Some(name)) => {
+            // Like Neo4j, an offset the zone does not use there is an error.
+            if !crate::temporal::zone::offset_matches(name, local, offset)? {
+                return Err(format!("time zone and offset do not match in `{text}`"));
+            }
+            (local, offset)
+        }
+        (Some(offset), None) => (local, offset),
         (None, Some(name)) => {
             crate::temporal::zone::resolve_local(name, local).map_err(|_| invalid())?
         }

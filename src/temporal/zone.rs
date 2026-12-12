@@ -78,6 +78,39 @@ pub fn resolve_local(name: &str, local: LocalDateTime) -> Result<(LocalDateTime,
     Ok((resolved, offset))
 }
 
+/// Whether zone `name` gives the civil datetime `local` the offset `offset`:
+/// its only offset, or either one in a fold. A time inside a gap has none.
+///
+/// # Arguments
+///
+/// * `name` - IANA zone identifier
+/// * `local` - Civil datetime in that zone
+/// * `offset` - Offset to check, in seconds east of UTC
+///
+/// # Returns
+///
+/// `true` when the zone uses that offset there, and also for years outside
+/// the time zone database's range, which cannot be checked
+///
+/// # Errors
+///
+/// Returns a message when the zone is unknown.
+pub fn offset_matches(name: &str, local: LocalDateTime, offset: Offset) -> Result<bool, String> {
+    use jiff::tz::AmbiguousOffset;
+    let zone = jiff::tz::TimeZone::get(name).map_err(|_| format!("unknown time zone `{name}`"))?;
+    let civil = Civil::from_date_and_nanos(local.date(), local.time().nanos());
+    let Ok(datetime) = civil.to_jiff() else {
+        return Ok(true);
+    };
+    Ok(match zone.to_ambiguous_timestamp(datetime).offset() {
+        AmbiguousOffset::Unambiguous { offset: only } => only.seconds() == offset,
+        AmbiguousOffset::Fold { before, after } => {
+            before.seconds() == offset || after.seconds() == offset
+        }
+        AmbiguousOffset::Gap { .. } => false,
+    })
+}
+
 /// A civil datetime for zone lookups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Civil {
@@ -271,5 +304,39 @@ mod tests {
         assert!(err.contains("out of range"), "{err}");
         let err = offset_for_civil("Europe/Stockholm", distant(-10_000)).expect_err("too far");
         assert!(err.contains("out of range"), "{err}");
+    }
+
+    #[test]
+    fn offset_matches_follows_the_zone_rules() {
+        let at = |text: &str| text.parse::<LocalDateTime>().expect(text);
+        let zone = "America/New_York";
+        assert_eq!(
+            offset_matches(zone, at("2020-07-01T12:00"), -4 * 3600),
+            Ok(true)
+        );
+        assert_eq!(
+            offset_matches(zone, at("2020-07-01T12:00"), -5 * 3600),
+            Ok(false)
+        );
+        // A fold has two offsets; a gap has none.
+        assert_eq!(
+            offset_matches(zone, at("2020-11-01T01:30"), -4 * 3600),
+            Ok(true)
+        );
+        assert_eq!(
+            offset_matches(zone, at("2020-11-01T01:30"), -5 * 3600),
+            Ok(true)
+        );
+        assert_eq!(
+            offset_matches(zone, at("2020-03-08T02:30"), -5 * 3600),
+            Ok(false)
+        );
+        assert_eq!(
+            offset_matches(zone, at("2020-03-08T02:30"), -4 * 3600),
+            Ok(false)
+        );
+        // Years the time zone database cannot represent are not checked.
+        assert_eq!(offset_matches(zone, at("+20000-01-01T00:00"), 0), Ok(true));
+        assert!(offset_matches("Nowhere/Special", at("2020-01-01T00:00"), 0).is_err());
     }
 }

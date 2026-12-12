@@ -14,6 +14,11 @@ pub const MIN_YEAR: i64 = -999_999_999;
 /// Largest supported year.
 pub const MAX_YEAR: i64 = 999_999_999;
 
+/// Day count of the first supported date, `-999999999-01-01`.
+const MIN_DAYS: i64 = days_from_civil(MIN_YEAR, 1, 1);
+/// Day count of the last supported date, `+999999999-12-31`.
+const MAX_DAYS: i64 = days_from_civil(MAX_YEAR, 12, 31);
+
 const DAYS_IN_MONTH: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 /// A civil date in the proleptic Gregorian calendar.
@@ -208,11 +213,17 @@ impl Date {
         Self::new(new_year, new_month, new_day)
     }
 
-    /// Add a whole number of days.
+    /// Whether the date lies within the supported year range.
+    pub const fn in_supported_range(self) -> bool {
+        MIN_DAYS <= self.days && self.days <= MAX_DAYS
+    }
+
+    /// Add a whole number of days; `None` past the supported year range.
     pub fn add_days(self, days: i64) -> Option<Self> {
-        Some(Self {
+        let date = Self {
             days: self.days.checked_add(days)?,
-        })
+        };
+        date.in_supported_range().then_some(date)
     }
 
     /// Replace the year, keeping month and day (clamped to the new month).
@@ -541,5 +552,19 @@ mod tests {
             non_leap.add_months(-1).expect("back").to_string(),
             "2022-12-31"
         );
+    }
+
+    #[test]
+    fn day_arithmetic_stays_within_the_supported_range() {
+        let first = Date::new(MIN_YEAR, 1, 1).expect("first");
+        let last = Date::new(MAX_YEAR, 12, 31).expect("last");
+        assert!(first.in_supported_range() && last.in_supported_range());
+        assert_eq!(first.add_days(-1), None);
+        assert_eq!(last.add_days(1), None);
+        assert_eq!(last.add_days(i64::MAX), None);
+        assert_eq!(first.add_days(1), Date::new(MIN_YEAR, 1, 2));
+        assert_eq!(last.add_days(-1), Date::new(MAX_YEAR, 12, 30));
+        assert!(!Date::from_days(MAX_DAYS + 1).in_supported_range());
+        assert!(!Date::from_days(MIN_DAYS - 1).in_supported_range());
     }
 }

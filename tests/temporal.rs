@@ -244,3 +244,85 @@ fn unknown_map_keys_are_errors() {
         assert!(err.message().contains("unknown component"), "{err}");
     }
 }
+
+#[test]
+fn duration_between_counts_days_on_the_local_time_line() {
+    let mut conn = connection();
+    // Clocks in New York sprang forward on 2020-03-08: noon to noon is one
+    // calendar day but 23 hours.
+    let rows = query(
+        &mut conn,
+        "WITH datetime('2020-03-07T12:00[America/New_York]') AS a, \
+              datetime('2020-03-08T12:00[America/New_York]') AS b \
+         RETURN duration.inDays(a, b), duration.between(a, b), \
+                duration.inSeconds(a, b), duration.between(b, a), \
+                a + duration.between(a, b) = b",
+    );
+    assert_eq!(rows, vec![vec!["P1D", "P1D", "PT23H", "P-1D", "true"]]);
+    // Months, then days, then the exact time that remains, across a change.
+    let rows = query(
+        &mut conn,
+        "WITH datetime('2020-01-31T12:00[Europe/Paris]') AS a, \
+              datetime('2020-03-31T11:00[Europe/Paris]') AS b \
+         RETURN duration.between(a, b), duration.inMonths(a, b), duration.inDays(a, b)",
+    );
+    assert_eq!(rows, vec![vec!["P1M30DT23H", "P1M", "P59D"]]);
+    // Different offsets compare on the first value's wall clock, where
+    // `2020-01-03T05:00+01:00` is `2020-01-02T23:00`, short of a whole day.
+    let rows = query(
+        &mut conn,
+        "WITH datetime('2020-01-01T23:30-05:00') AS a \
+         RETURN duration.between(a, datetime('2020-01-02T05:00+01:00')), \
+                duration.inDays(a, datetime('2020-01-03T05:00+01:00')), \
+                duration.inDays(a, datetime('2020-01-03T06:00+01:00'))",
+    );
+    assert_eq!(rows, vec![vec!["PT-30M", "PT0S", "P1D"]]);
+}
+
+#[test]
+fn datetime_offsets_must_match_their_zone() {
+    let mut conn = connection();
+    // Both offsets of a fold are valid.
+    let rows = query(
+        &mut conn,
+        "RETURN datetime('2020-11-01T01:30-04:00[America/New_York]') AS a, \
+                datetime('2020-11-01T01:30-05:00[America/New_York]') AS b",
+    );
+    assert_eq!(
+        rows,
+        vec![vec![
+            "2020-11-01T01:30-04:00[America/New_York]",
+            "2020-11-01T01:30-05:00[America/New_York]"
+        ]]
+    );
+    for source in [
+        "RETURN datetime('2020-11-01T01:30+09:00[America/New_York]')",
+        // No offset is valid inside a gap.
+        "RETURN datetime('2020-03-08T02:30-05:00[America/New_York]')",
+    ] {
+        let err = conn.query(source, &Params::new()).expect_err(source);
+        assert!(err.message().contains("do not match"), "{err}");
+    }
+}
+
+#[test]
+fn temporal_arithmetic_stays_within_the_supported_years() {
+    let mut conn = connection();
+    let rows = query(
+        &mut conn,
+        "RETURN date('+999999999-12-30') + duration('P1D') AS a, \
+                date('-999999999-01-02') - duration('P1D') AS b",
+    );
+    assert_eq!(rows, vec![vec!["+999999999-12-31", "-999999999-01-01"]]);
+    for source in [
+        "RETURN date('+999999999-12-31') + duration('P1D')",
+        "RETURN date('-999999999-01-01') - duration('P1D')",
+        "RETURN localdatetime('+999999999-12-31T23:59:59') + duration('PT1S')",
+        "RETURN date('2020-01-01') + duration({days: 4000000000000})",
+        "RETURN datetime.fromepoch(9223372036854775807, 0)",
+    ] {
+        let err = conn.query(source, &Params::new()).expect_err(source);
+        assert_eq!(err.code(), grafile::ErrorCode::Type, "{source}");
+        assert!(err.message().contains("out of range"), "{err}");
+    }
+}
