@@ -78,3 +78,20 @@ fn load_csv_options_and_errors() {
         .expect_err("remote");
     assert_eq!(err.code(), grafile::ErrorCode::Unsupported);
 }
+
+#[test]
+fn repeated_headers_name_their_last_column() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("dup.csv");
+    std::fs::write(&path, "k,v,k\n1,2,3\n").expect("write");
+    let source = path.to_str().expect("path");
+    let mut conn = connection();
+    let rows = query(
+        &mut conn,
+        &format!(
+            "LOAD CSV WITH HEADERS FROM '{source}' AS row \
+             CREATE (n:Row) SET n = row RETURN keys(row), row.k, n.k, size(keys(n))"
+        ),
+    );
+    assert_eq!(rows, vec![vec!["[k, v]", "3", "3", "2"]]);
+}

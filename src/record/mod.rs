@@ -201,11 +201,11 @@ impl PartialOrd for Value {
 }
 
 impl Ord for Value {
-    /// Total order used for sorting, grouping and index-style comparisons.
+    /// Total order used for sorting and grouping.
     ///
-    /// Across types the order is `null < boolean < number < string < bytes <
-    /// list < node < edge`; numbers compare numerically across integers and
-    /// floats; NaN sorts consistently via `total_cmp`.
+    /// Across types the order is Neo4j's orderability (see `rank`);
+    /// numbers compare numerically across integers, floats and decimals,
+    /// with NaN above every other number.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
         match (self, other) {
@@ -478,6 +478,41 @@ pub fn numeric_type_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
+/// Map entries with every key once: a repeated key keeps the position of its
+/// first occurrence and the value of its last, as successive assignments to
+/// one key would (`{a: 1, b: 2, a: 3}` is `{a: 3, b: 2}`).
+///
+/// # Arguments
+///
+/// * `entries` - Key-value pairs in source order, possibly repeating keys
+///
+/// # Returns
+///
+/// The entries with repeated keys merged, in first-occurrence order
+pub fn last_value_per_key<K: Eq + std::hash::Hash, V>(entries: Vec<(K, V)>) -> Vec<(K, V)> {
+    use std::hash::BuildHasher;
+    if entries.len() < 2 {
+        return entries;
+    }
+    let state = hashbrown::DefaultHashBuilder::default();
+    // Positions into `unique`, so keys are hashed in place, never cloned.
+    let mut positions = hashbrown::HashTable::<usize>::with_capacity(entries.len());
+    let mut unique: Vec<(K, V)> = Vec::with_capacity(entries.len());
+    for (key, value) in entries {
+        let hash = state.hash_one(&key);
+        match positions.find(hash, |&index| unique[index].0 == key) {
+            Some(&index) => unique[index].1 = value,
+            None => {
+                positions.insert_unique(hash, unique.len(), |&index| {
+                    state.hash_one(&unique[index].0)
+                });
+                unique.push((key, value));
+            }
+        }
+    }
+    unique
+}
+
 /// The first unequal ordering, or `Equal` when every one is equal: the
 /// lexicographic combination of element comparisons.
 pub fn first_difference(
@@ -489,26 +524,29 @@ pub fn first_difference(
 }
 
 /// Cross-type orderability, matching Neo4j: maps first, then nodes,
-/// relationships, lists, strings, booleans, numbers, with null last
-/// (`ORDER BY` places nulls last ascending). Paths are lists internally, so
-/// they rank with lists and are separated by [`compare_lists`].
+/// relationships, lists, points, temporal values (zoned datetimes, local
+/// datetimes, dates, zoned times, local times, durations), strings,
+/// booleans and numbers, with null last (`ORDER BY` places nulls last
+/// ascending). Paths are lists internally, so they rank with lists and
+/// [`compare_lists`] puts them after plain lists, still before points.
+/// Bytes have no Cypher counterpart and rank just before strings.
 fn rank(value: &Value) -> u8 {
     match value {
         Value::Map(_) => 1,
         Value::Node(_) => 2,
         Value::Edge(_) => 3,
         Value::List(_) => 4,
-        Value::Bytes(_) => 5,
-        Value::Text(_) => 6,
-        Value::Bool(_) => 7,
-        Value::Int(_) | Value::Float(_) | Value::Decimal(_) => 8,
-        Value::Date(_) => 9,
+        Value::Point(_) => 5,
+        Value::DateTime(_) => 6,
+        Value::LocalDateTime(_) => 7,
+        Value::Date(_) => 8,
+        Value::Time(_) => 9,
         Value::LocalTime(_) => 10,
-        Value::Time(_) => 11,
-        Value::LocalDateTime(_) => 12,
-        Value::DateTime(_) => 13,
-        Value::Duration(_) => 14,
-        Value::Point(_) => 15,
+        Value::Duration(_) => 11,
+        Value::Bytes(_) => 12,
+        Value::Text(_) => 13,
+        Value::Bool(_) => 14,
+        Value::Int(_) | Value::Float(_) | Value::Decimal(_) => 15,
         Value::Null => 16,
     }
 }
@@ -2069,5 +2107,16 @@ mod tests {
         assert_eq!(record.props[1].0, 3);
         assert!(record.remove(3));
         assert!(!record.remove(3));
+    }
+
+    #[test]
+    fn last_value_per_key_keeps_first_positions_and_last_values() {
+        let entries = vec![("a", 1), ("b", 2), ("a", 3), ("c", 4), ("b", 5), ("a", 6)];
+        assert_eq!(
+            last_value_per_key(entries),
+            vec![("a", 6), ("b", 5), ("c", 4)]
+        );
+        assert_eq!(last_value_per_key(vec![("a", 1)]), vec![("a", 1)]);
+        assert!(last_value_per_key(Vec::<(String, i64)>::new()).is_empty());
     }
 }

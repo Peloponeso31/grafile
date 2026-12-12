@@ -262,6 +262,17 @@ impl Connection {
     }
 
     /// Commit the active transaction.
+    ///
+    /// A statement that fails inside an explicit transaction may already
+    /// have written part of its changes, so it dooms the transaction: later
+    /// statements fail with `Misuse` until [`Connection::rollback`], and a
+    /// commit rolls back instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Misuse` without a transaction, or after rolling back a doomed
+    /// one; otherwise the error that made the commit fail, after which the
+    /// transaction is rolled back.
     pub fn commit(&mut self) -> Result<()> {
         self.db.commit()
     }
@@ -377,6 +388,11 @@ impl Connection {
             phase: Phase::Runtime,
             error,
         };
+        if self.db.txn_failed() {
+            return Err(runtime(Error::misuse(
+                "a statement failed in this transaction; roll it back",
+            )));
+        }
         let parsed = match cypher::parse_statement(source).map_err(compile)? {
             cypher::Statement::Query(parsed) => parsed,
             cypher::Statement::Ddl(ddl) => return self.execute_ddl(&ddl),
@@ -457,6 +473,10 @@ impl Connection {
             Err(error) => {
                 if auto_write {
                     let _ = self.db.rollback();
+                } else if program.mutating {
+                    // Writes made before the failure stay in the open
+                    // transaction; it must not commit them.
+                    self.db.mark_txn_failed();
                 }
                 Err(runtime(error))
             }
@@ -493,6 +513,8 @@ impl Connection {
             Err(error) => {
                 if !started && self.auto_commit {
                     let _ = self.db.rollback();
+                } else {
+                    self.db.mark_txn_failed();
                 }
                 Err(runtime(error))
             }

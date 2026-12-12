@@ -2371,6 +2371,14 @@ impl<'a> Executor<'a> {
                 let type_id = self.resolve_edge_type(*edge_type)?;
                 let src_id = self.reg_node(*src)?;
                 let dst_id = self.reg_node(*dst)?;
+                // A bound node exists unless this statement deleted it, so
+                // that set is the only check the unchecked create needs.
+                if self.db.node_deleted(src_id) || self.db.node_deleted(dst_id) {
+                    return Err(Error::new(
+                        ErrorCode::NotFound,
+                        "EntityNotFound: cannot create a relationship with a deleted node",
+                    ));
+                }
                 let props = self.resolve_props(*props)?;
                 let id = self
                     .db
@@ -2423,28 +2431,7 @@ impl<'a> Executor<'a> {
                 }
             }
             Op::ReplaceProperties { target, props } => {
-                // `SET x = y` copies y's properties when y is an entity.
-                let value = self.reg_value(*props)?;
-                let entries = match value {
-                    Value::Map(_) => self.resolve_props(*props)?,
-                    Value::Node(id) => self
-                        .db
-                        .get_node(id)?
-                        .map(|record| record.props)
-                        .unwrap_or_default(),
-                    Value::Edge(id) => self
-                        .db
-                        .get_edge(id)?
-                        .map(|record| record.props)
-                        .unwrap_or_default(),
-                    Value::Null => Vec::new(),
-                    other => {
-                        return Err(Error::type_error(format!(
-                            "SET expects a map, node or relationship, got {}",
-                            other.type_name()
-                        )));
-                    }
-                };
+                let entries = self.set_source_props(*props)?;
                 // Replacing properties on a null binding is a no-op.
                 match self.reg_value(*target)? {
                     Value::Null => {}
@@ -2466,7 +2453,7 @@ impl<'a> Executor<'a> {
                 // Merging into a null binding is a no-op. Entries with a null
                 // value remove the property, like `SET n.key = null`.
                 if !matches!(self.regs[*target as usize], Reg::Value(Value::Null)) {
-                    let entries = self.resolve_props(*props)?;
+                    let entries = self.set_source_props(*props)?;
                     match self.reg_value(*target)? {
                         Value::Node(id) => {
                             for (key, value) in entries {
@@ -2638,6 +2625,30 @@ impl<'a> Executor<'a> {
             }
         }
         Ok(Some(types))
+    }
+
+    /// The properties the right side of `SET x = y` or `SET x += y`
+    /// assigns: a map's entries, a node's or relationship's properties
+    /// (copied), or none for null.
+    fn set_source_props(&mut self, reg: u32) -> Result<Vec<(u32, Value)>> {
+        match self.reg_value(reg)? {
+            Value::Map(_) => self.resolve_props(reg),
+            Value::Node(id) => Ok(self
+                .db
+                .get_node(id)?
+                .map(|record| record.props)
+                .unwrap_or_default()),
+            Value::Edge(id) => Ok(self
+                .db
+                .get_edge(id)?
+                .map(|record| record.props)
+                .unwrap_or_default()),
+            Value::Null => Ok(Vec::new()),
+            other => Err(Error::type_error(format!(
+                "SET expects a map, node or relationship, got {}",
+                other.type_name()
+            ))),
+        }
     }
 
     fn resolve_props(&mut self, reg: u32) -> Result<Vec<(u32, Value)>> {
@@ -4197,8 +4208,11 @@ fn compare_value(op: u8, a: &Value, b: &Value) -> Result<Value> {
         (Value::Time(x), Value::Time(y)) => x.cmp(y),
         (Value::LocalDateTime(x), Value::LocalDateTime(y)) => x.cmp(y),
         (Value::DateTime(x), Value::DateTime(y)) => x.cmp(y),
-        (Value::Duration(x), Value::Duration(y)) => x.cmp(y),
-        (Value::Point(x), Value::Point(y)) => x.cmp(y),
+        // Months have no fixed length, and points have no natural order:
+        // like Neo4j, neither compares with `<` (`ORDER BY` still sorts them).
+        (Value::Duration(_), Value::Duration(_)) | (Value::Point(_), Value::Point(_)) => {
+            return Ok(Value::Null);
+        }
         (
             Value::Date(_)
             | Value::LocalTime(_)
@@ -4979,6 +4993,7 @@ fn call_datetime_from_epoch(args: &[Value]) -> Result<Value> {
     match (args.first(), args.get(1)) {
         (Some(Value::Int(seconds)), Some(Value::Int(nanos))) => {
             let local = LocalDateTime::from_epoch(*seconds, *nanos)
+                .filter(|local| local.date().in_supported_range())
                 .ok_or_else(|| Error::type_error("datetime.fromepoch(): out of range"))?;
             Ok(Value::DateTime(
                 DateTime::new(local, 0, None).expect("zero offset"),
@@ -4996,6 +5011,7 @@ fn call_datetime_from_epoch_millis(args: &[Value]) -> Result<Value> {
             let seconds = millis.div_euclid(1_000);
             let nanos = millis.rem_euclid(1_000) * 1_000_000;
             let local = LocalDateTime::from_epoch(seconds, nanos)
+                .filter(|local| local.date().in_supported_range())
                 .ok_or_else(|| Error::type_error("datetime.fromepochmillis(): out of range"))?;
             Ok(Value::DateTime(
                 DateTime::new(local, 0, None).expect("zero offset"),
@@ -5656,6 +5672,16 @@ fn load_csv_rows(path: &str, with_headers: bool, terminator: u8) -> Result<Vec<V
             .iter()
             .map(std::sync::Arc::from)
             .collect();
+        // A repeated header names its last column, as a repeated map key
+        // keeps its last value.
+        let columns = crate::record::last_value_per_key(
+            headers
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(column, header)| (header, column))
+                .collect(),
+        );
         for record in reader.records() {
             let record = record.map_err(io_error)?;
             if record.len() > headers.len() {
@@ -5669,12 +5695,11 @@ fn load_csv_rows(path: &str, with_headers: bool, terminator: u8) -> Result<Vec<V
                     ),
                 ));
             }
-            let entries: Vec<(std::sync::Arc<str>, Value)> = headers
+            let entries: Vec<(std::sync::Arc<str>, Value)> = columns
                 .iter()
-                .enumerate()
-                .map(|(index, header)| {
+                .map(|(header, column)| {
                     let value = record
-                        .get(index)
+                        .get(*column)
                         .map_or(Value::Null, |field| Value::Text(field.into()));
                     (header.clone(), value)
                 })

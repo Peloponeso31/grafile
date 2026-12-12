@@ -160,6 +160,10 @@ grafile> MATCH (n:Person {name: 'alice'}) RETURN n;
 {"n":{"id":1,"labels":["Person"],"properties":{"name":"alice","age":30}}}
 ```
 
+`.mode quote` writes every value as Cypher source (temporal values as
+constructor calls such as `date('2020-01-01')`), so a row pastes back into
+a query as the same values.
+
 ### Checking integrity
 
 `grafile check FILE` opens the database read-only and compares every derived
@@ -301,6 +305,12 @@ fn main() -> Result<(), grafile::Error> {
     Ok(())
 }
 ```
+
+Inside an explicit transaction a statement is atomic only on its own: a
+failure that wrote nothing (a syntax error, a read error) leaves the
+transaction usable, but one that fails after writing dooms it, as in Neo4j.
+Later statements then fail with `Misuse` until `rollback`, and `commit`
+rolls back and reports the failure.
 
 A connection that finds the database locked by another connection fails at
 once with `Busy`. `Connection::set_busy_timeout` (or

@@ -21,7 +21,7 @@ use crate::cypher::{
 };
 use crate::engine::Database;
 use crate::error::{Error, ErrorCode, Result};
-use crate::record::Value;
+use crate::record::{Value, last_value_per_key};
 use crate::vdbe::NO_KEY;
 use plan::{AggFn, AggItem, CreateItem, IndexSeek, PathElement, Plan, SubqueryResult};
 
@@ -1836,16 +1836,24 @@ impl<'a> Planner<'a> {
         let Expr::Map(entries) = properties else {
             return Err(Error::syntax("properties must be a map literal"));
         };
+        // Literals and expressions are built apart, so a repeated key is
+        // settled here, where source order is still known.
+        let entries = last_value_per_key(
+            entries
+                .iter()
+                .map(|(key, value)| (key.as_str(), value))
+                .collect(),
+        );
         let mut literals = Vec::new();
         let mut exprs = Vec::new();
         for (key, value) in entries {
             if let Expr::Literal(value) = value {
                 // Null literals are kept so MERGE can reject them; creating
                 // simply drops them.
-                literals.push((key.clone(), value.clone()));
+                literals.push((key.to_owned(), value.clone()));
             } else {
                 validate_expr(value, scope)?;
-                exprs.push((key.clone(), value.clone()));
+                exprs.push((key.to_owned(), value.clone()));
             }
         }
         Ok((literals, exprs))
@@ -1977,13 +1985,17 @@ impl<'a> Planner<'a> {
         }
 
         // The match plan uses the same variable names, with the pattern's
-        // unbound elements still unbound.
+        // unbound elements still unbound. It looks for the properties the
+        // create items would write: a repeated key keeps its last value.
         let mut match_pattern = path.clone();
         match_pattern.start.variable = Some(path_vars[0].clone());
+        merge_properties(&mut match_pattern.start.properties);
         let mut index = 1;
         for segment in &mut match_pattern.segments {
             segment.relationship.variable = Some(path_vars[index].clone());
             segment.node.variable = Some(path_vars[index + 1].clone());
+            merge_properties(&mut segment.relationship.properties);
+            merge_properties(&mut segment.node.properties);
             index += 2;
         }
         let mut match_plan = Plan::Empty;
@@ -3055,6 +3067,10 @@ impl Kind {
     }
 }
 
+/// Kinds of the variables a comprehension, quantifier or `reduce` binds,
+/// shadowing the query scope; `None` when a binder's kind is unknown.
+type Locals = FastMap<String, Option<Kind>>;
+
 /// The kind of an expression when it can be decided without looking at the
 /// data; `None` when it depends on runtime values.
 fn static_kind(expr: &Expr, scope: &FastMap<String, VarKind>) -> Option<Kind> {
@@ -3067,7 +3083,7 @@ fn static_kind(expr: &Expr, scope: &FastMap<String, VarKind>) -> Option<Kind> {
 fn static_kind_with(
     expr: &Expr,
     scope: &FastMap<String, VarKind>,
-    locals: Option<&FastMap<String, Kind>>,
+    locals: Option<&Locals>,
 ) -> Option<Kind> {
     match expr {
         Expr::ExistsSubquery(_) => Some(Kind::Boolean),
@@ -3092,7 +3108,7 @@ fn static_kind_with(
         }),
         Expr::Parameter(_) => None,
         Expr::Variable(name) => match locals.and_then(|locals| locals.get(name).copied()) {
-            Some(kind) => Some(kind),
+            Some(kind) => kind,
             None => match scope.get(name) {
                 Some(VarKind::Node) => Some(Kind::Node),
                 Some(VarKind::Edge) => Some(Kind::Edge),
@@ -3114,9 +3130,8 @@ fn static_kind_with(
         }
         // Indexing yields an element or property value of unknown kind.
         Expr::Subscript { .. } => None,
-        Expr::Slice { base, .. } => {
-            static_kind(base, scope).filter(|kind| *kind == Kind::List || *kind == Kind::Text)
-        }
+        Expr::Slice { base, .. } => static_kind_with(base, scope, locals)
+            .filter(|kind| *kind == Kind::List || *kind == Kind::Text),
         Expr::ListComprehension { .. } | Expr::PatternComprehension { .. } => Some(Kind::List),
         Expr::Quantifier { .. } => Some(Kind::Boolean),
         Expr::Reduce { .. } => None,
@@ -3169,11 +3184,11 @@ fn static_kind_with(
         } => {
             let mut kinds = alternatives
                 .iter()
-                .map(|(_, then)| static_kind(then, scope))
+                .map(|(_, then)| static_kind_with(then, scope, locals))
                 .chain(
                     default
                         .as_deref()
-                        .map(|default| static_kind(default, scope)),
+                        .map(|default| static_kind_with(default, scope, locals)),
                 )
                 .collect::<Vec<_>>();
             kinds.dedup();
@@ -3194,7 +3209,7 @@ fn static_function_kind(
     name: &str,
     args: &[Expr],
     scope: &FastMap<String, VarKind>,
-    locals: Option<&FastMap<String, Kind>>,
+    locals: Option<&Locals>,
 ) -> Option<Kind> {
     Some(match name.to_ascii_lowercase().as_str() {
         "id" | "size" | "length" | "count" | "sum" | "avg" | "stdev" | "stdevp"
@@ -3239,7 +3254,7 @@ fn check_expr_kinds(expr: &Expr, scope: &FastMap<String, VarKind>) -> Result<()>
 fn list_element_kind(
     list: &Expr,
     scope: &FastMap<String, VarKind>,
-    locals: Option<&FastMap<String, Kind>>,
+    locals: Option<&Locals>,
 ) -> Option<Kind> {
     let Expr::List(items) = list else {
         return None;
@@ -3259,7 +3274,7 @@ fn list_element_kind(
 fn check_expr_kinds_with(
     expr: &Expr,
     scope: &FastMap<String, VarKind>,
-    locals: Option<&FastMap<String, Kind>>,
+    locals: Option<&Locals>,
 ) -> Result<()> {
     let require = |kind: Option<Kind>, wanted: &[Kind], what: &str| -> Result<()> {
         if let Some(kind) = kind
@@ -3299,11 +3314,7 @@ fn check_expr_kinds_with(
             op: UnaryOp::Not,
             expr: operand,
         } => {
-            require(
-                static_kind(operand, scope),
-                &[Kind::Boolean, Kind::Null],
-                "NOT",
-            )?;
+            require(kind(operand), &[Kind::Boolean, Kind::Null], "NOT")?;
         }
         Expr::Binary { op, left, right } => match op {
             BinaryOp::And | BinaryOp::Or | BinaryOp::Xor => {
@@ -3368,9 +3379,9 @@ fn check_expr_kinds_with(
         } => {
             check_expr_kinds_with(list, scope, locals)?;
             let inner = binder_locals(var, list, scope, locals);
-            check_expr_kinds_with(predicate, scope, inner.as_ref())?;
+            check_expr_kinds_with(predicate, scope, Some(&inner))?;
             require(
-                static_kind_with(predicate, scope, inner.as_ref()),
+                static_kind_with(predicate, scope, Some(&inner)),
                 &[Kind::Boolean, Kind::Null],
                 "quantifier predicate",
             )?;
@@ -3385,17 +3396,31 @@ fn check_expr_kinds_with(
             check_expr_kinds_with(list, scope, locals)?;
             let inner = binder_locals(var, list, scope, locals);
             if let Some(predicate) = predicate {
-                check_expr_kinds_with(predicate, scope, inner.as_ref())?;
+                check_expr_kinds_with(predicate, scope, Some(&inner))?;
                 require(
-                    static_kind_with(predicate, scope, inner.as_ref()),
+                    static_kind_with(predicate, scope, Some(&inner)),
                     &[Kind::Boolean, Kind::Null],
                     "comprehension predicate",
                 )?;
             }
             if let Some(projection) = projection {
-                check_expr_kinds_with(projection, scope, inner.as_ref())?;
+                check_expr_kinds_with(projection, scope, Some(&inner))?;
             }
             return Ok(());
+        }
+        Expr::Reduce {
+            accumulator,
+            init,
+            var,
+            list,
+            expression: step,
+        } => {
+            check_expr_kinds_with(init, scope, locals)?;
+            check_expr_kinds_with(list, scope, locals)?;
+            // The accumulator's kind may change from one step to the next.
+            let mut inner = binder_locals(var, list, scope, locals);
+            inner.insert(accumulator.clone(), None);
+            return check_expr_kinds_with(step, scope, Some(&inner));
         }
         _ => {}
     }
@@ -3465,18 +3490,26 @@ fn check_expr_kinds_with(
     }
 }
 
-/// The element-kind overlay for a comprehension or quantifier binder, when
-/// the list's element kind is known.
+/// The overlay inside a comprehension or quantifier: the binder shadows any
+/// outer variable of its name, with the list's element kind when known.
 fn binder_locals(
     var: &str,
     list: &Expr,
     scope: &FastMap<String, VarKind>,
-    locals: Option<&FastMap<String, Kind>>,
-) -> Option<FastMap<String, Kind>> {
-    let element = list_element_kind(list, scope, locals)?;
+    locals: Option<&Locals>,
+) -> Locals {
+    let element = list_element_kind(list, scope, locals);
     let mut inner = locals.cloned().unwrap_or_default();
     inner.insert(var.to_owned(), element);
-    Some(inner)
+    inner
+}
+
+/// Keep one entry per key of a pattern's property map, the last, as the map
+/// value it stands for does.
+fn merge_properties(properties: &mut Option<Expr>) {
+    if let Some(Expr::Map(entries)) = properties {
+        *entries = last_value_per_key(std::mem::take(entries));
+    }
 }
 
 fn expr_kind(expr: &Expr, scope: &FastMap<String, VarKind>) -> VarKind {

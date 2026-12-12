@@ -280,3 +280,87 @@ fn foreach_updates_and_nests() {
     let rows = query(&mut conn, "MATCH (p:Pair) RETURN count(*)");
     assert_eq!(rows, vec![vec!["4"]]);
 }
+
+#[test]
+fn relationships_never_attach_to_nodes_deleted_by_the_statement() {
+    let mut conn = connection();
+    for source in [
+        "CREATE (n:D) WITH n DELETE n CREATE (n)-[:R]->(:M)",
+        "CREATE (n:D) WITH n DELETE n CREATE (:M)-[:R]->(n)",
+        "CREATE (n:D) WITH n DELETE n MERGE (n)-[:R]->(:M)",
+        "CREATE (n:D) WITH n DELETE n FOREACH (x IN [1] | CREATE (n)-[:R]->(:M))",
+    ] {
+        let err = conn.execute(source).expect_err(source);
+        assert_eq!(err.code(), grafile::ErrorCode::NotFound, "{source}");
+    }
+    // Every statement rolled back whole, and the integrity check that runs
+    // when `conn` drops finds no dangling relationship.
+    let rows = query(&mut conn, "MATCH (n) RETURN count(n)");
+    assert_eq!(rows, vec![vec!["0"]]);
+}
+
+#[test]
+fn repeated_map_keys_keep_their_last_value() {
+    let mut conn = connection();
+    let rows = query(
+        &mut conn,
+        "WITH 5 AS x RETURN {a: 1, b: 2, a: 3} AS m, {a: x, a: null} AS n, \
+         {a: x, b: 1, a: x + 1} AS o",
+    );
+    assert_eq!(
+        rows,
+        vec![vec!["{a: 3, b: 2}", "{a: null}", "{a: 6, b: 1}"]]
+    );
+    // Created entities store each key once, with its last value: literal and
+    // computed values mix in source order, and a null winner drops the key.
+    conn.execute(
+        "WITH 5 AS x CREATE (:K {i: 1, a: x, a: 2}), (:K {i: 2, a: 2, a: x}), \
+         (:K {i: 3, a: 1, a: null}), (:K {i: 4})-[:R {w: 1, w: 2}]->(:K {i: 5})",
+    )
+    .expect("create");
+    let rows = query(
+        &mut conn,
+        "MATCH (n:K) RETURN n.i, n.a, size(keys(n)) ORDER BY n.i",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec!["1", "2", "2"],
+            vec!["2", "5", "2"],
+            vec!["3", "null", "1"],
+            vec!["4", "null", "1"],
+            vec!["5", "null", "1"],
+        ]
+    );
+    let rows = query(&mut conn, "MATCH ()-[r:R]->() RETURN r.w, size(keys(r))");
+    assert_eq!(rows, vec![vec!["2", "1"]]);
+    conn.execute("MATCH (n:K {i: 1}) SET n = {b: 1, b: 2}")
+        .expect("replace");
+    let rows = query(
+        &mut conn,
+        "MATCH (n:K) WHERE n.b IS NOT NULL RETURN keys(n), n.b",
+    );
+    assert_eq!(rows, vec![vec!["[b]", "2"]]);
+    // MERGE looks for the winning value.
+    conn.execute("MERGE (n:K {i: 2, i: 5})").expect("merge");
+    let rows = query(&mut conn, "MATCH (n:K) RETURN count(n)");
+    assert_eq!(rows, vec![vec!["5"]]);
+}
+
+#[test]
+fn set_copies_entity_properties_with_either_operator() {
+    let mut conn = connection();
+    conn.execute("CREATE (:A {x: 1})-[:R {w: 5}]->(:B {z: 3})")
+        .expect("seed");
+    let rows = query(
+        &mut conn,
+        "MATCH (a:A)-[r]->(b) SET b += r, r += a RETURN b.z, b.w, r.w, r.x",
+    );
+    assert_eq!(rows, vec![vec!["3", "5", "5", "1"]]);
+    let rows = query(&mut conn, "MATCH (b:B) SET b = null RETURN keys(b)");
+    assert_eq!(rows, vec![vec!["[]"]]);
+    let err = conn
+        .execute("MATCH (a:A) SET a += 5")
+        .expect_err("not a map");
+    assert_eq!(err.code(), grafile::ErrorCode::Type);
+}

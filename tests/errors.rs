@@ -112,6 +112,11 @@ fn static_type_errors_are_compile_time() {
             "RETURN all(x IN [1] WHERE x + 1)",
             grafile::ErrorCode::Syntax,
         ),
+        ("RETURN [x IN ['a'] | x - 1]", grafile::ErrorCode::Syntax),
+        (
+            "RETURN reduce(s = 0, x IN ['a'] | s - x)",
+            grafile::ErrorCode::Syntax,
+        ),
     ] {
         let err = conn.query(source, &Params::new()).expect_err(source);
         assert_eq!(err.code(), code, "{source}");
@@ -271,4 +276,55 @@ fn explain_returns_the_plan_and_profile_is_named() {
         .query("EXPLAIN PROFILE RETURN 1", &Params::new())
         .expect_err("two prefixes");
     assert_eq!(err.code(), grafile::ErrorCode::Syntax);
+}
+
+#[test]
+fn tokens_after_return_are_reported_as_found() {
+    let mut conn = connection();
+    for (source, message) in [
+        // A second string literal is not an SQL-style escaped quote.
+        ("RETURN 'it''s'", "expected a clause"),
+        ("RETURN 1 2", "expected a clause"),
+        (
+            "RETURN 1 MATCH (n) RETURN n",
+            "RETURN can only be used at the end",
+        ),
+    ] {
+        let err = conn.query(source, &Params::new()).expect_err(source);
+        assert_eq!(err.code(), grafile::ErrorCode::Syntax, "{source}");
+        assert!(err.message().contains(message), "{source}: {err}");
+    }
+}
+
+#[test]
+fn unicode_escapes_take_four_hex_digits_and_surrogate_pairs() {
+    let mut conn = connection();
+    let rows = query(
+        &mut conn,
+        "RETURN '\\u00e9' AS a, '\\ud83c\\udf89' AS b, size('\\ud83c\\udf89') AS c",
+    );
+    assert_eq!(rows, vec![vec!["\u{e9}", "\u{1f389}", "1"]]);
+    for source in [
+        "RETURN '\\ud83c'",
+        "RETURN '\\ud83cx'",
+        "RETURN '\\udf89'",
+        "RETURN '\\u12'",
+        "RETURN '\\u+123'",
+    ] {
+        let err = conn.query(source, &Params::new()).expect_err(source);
+        assert_eq!(err.code(), grafile::ErrorCode::Syntax, "{source}");
+    }
+}
+
+#[test]
+fn binders_shadow_outer_variables_in_static_checks() {
+    let mut conn = connection();
+    // Each binder hides the outer variable of its name, whatever its kind.
+    let rows = query(
+        &mut conn,
+        "WITH [1, 2, 3] AS x, 'a' AS s \
+         RETURN [x IN x | x * 2] AS a, [s IN [true, false] WHERE NOT s] AS b, \
+                reduce(s = 0, x IN [1, 2] | s - x) AS c, all(x IN x WHERE x - 1 >= 0) AS d",
+    );
+    assert_eq!(rows, vec![vec!["[2, 4, 6]", "[false]", "-3", "true"]]);
 }

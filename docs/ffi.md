@@ -207,7 +207,9 @@ in the query, as in `toDecimal($amount)`.
   state (a hot journal left by a crashed writer is replayed automatically
   before reading).
 - Write transactions are explicit: `grafile_begin` … `grafile_commit` /
-  `grafile_rollback`. Without them each statement auto-commits.
+  `grafile_rollback`. Without them each statement auto-commits. A statement
+  that fails after writing dooms the transaction: later statements fail
+  with `GRAFILE_MISUSE` and `grafile_commit` rolls back.
 
 ## Limitations
 

@@ -74,6 +74,67 @@ fn ordering_uses_the_neo4j_type_order_with_nulls_last() {
 }
 
 #[test]
+fn ordering_places_points_and_temporal_values_between_paths_and_strings() {
+    let mut conn = connection();
+    conn.execute("CREATE (:O)-[:R]->(:O)").expect("seed");
+    let source = "MATCH p = (n)-[r]->() WITH n, r, p LIMIT 1 \
+         UNWIND [1, 'a', true, null, [1], {k: 1}, n, r, p, duration('P1D'), \
+         localtime('10:00'), time('10:00Z'), date('2020-01-01'), \
+         localdatetime('2020-01-01T00:00'), datetime('2020-01-01T00:00Z'), \
+         point({x: 1, y: 1})] AS v \
+         RETURN valueType(v) ORDER BY v";
+    let expected = [
+        "MAP NOT NULL",
+        "NODE NOT NULL",
+        "RELATIONSHIP NOT NULL",
+        "LIST<INTEGER NOT NULL> NOT NULL",
+        "PATH NOT NULL",
+        "POINT NOT NULL",
+        "ZONED DATETIME NOT NULL",
+        "LOCAL DATETIME NOT NULL",
+        "DATE NOT NULL",
+        "ZONED TIME NOT NULL",
+        "LOCAL TIME NOT NULL",
+        "DURATION NOT NULL",
+        "STRING NOT NULL",
+        "BOOLEAN NOT NULL",
+        "INTEGER NOT NULL",
+        "NULL",
+    ];
+    let rows = query(&mut conn, source);
+    assert_eq!(rows, expected.map(|name| vec![name.to_owned()]));
+    let rows = query(&mut conn, &source.replace("ORDER BY v", "ORDER BY v DESC"));
+    let mut descending = expected.map(|name| vec![name.to_owned()]);
+    descending.reverse();
+    assert_eq!(rows, descending);
+    // min and max follow the same order across types.
+    let rows = query(
+        &mut conn,
+        "UNWIND [date('2020-01-01'), 'a', point({x: 1, y: 1}), 2] AS v \
+         RETURN valueType(min(v)), valueType(max(v))",
+    );
+    assert_eq!(rows, vec![vec!["POINT NOT NULL", "INTEGER NOT NULL"]]);
+}
+
+#[test]
+fn durations_and_points_are_not_ordered_by_comparison_operators() {
+    let mut conn = connection();
+    let rows = query(
+        &mut conn,
+        "RETURN duration('P1M') < duration('P31D') AS a, \
+         duration('P1D') >= duration('PT1H') AS b, \
+         point({x: 1, y: 1}) < point({x: 2, y: 2}) AS c, \
+         point({x: 1, y: 1}) <= point({x: 1, y: 1}) AS d, \
+         duration('P1D') = duration('P1D') AS e, \
+         date('2020-01-01') < date('2020-01-02') AS f",
+    );
+    assert_eq!(
+        rows,
+        vec![vec!["null", "null", "null", "null", "true", "true"]]
+    );
+}
+
+#[test]
 fn concatenation_operator_joins_strings_and_lists_only() {
     let mut conn = connection();
     let rows = query(

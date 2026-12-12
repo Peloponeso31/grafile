@@ -14,7 +14,7 @@ use crate::cypher::{Expr, QuantifierKind, SetItem};
 use crate::error::{Error, Result};
 use crate::planner::Prepared;
 use crate::planner::plan::{CreateItem, Plan, SubqueryResult};
-use crate::record::Value;
+use crate::record::{Value, last_value_per_key};
 use crate::vdbe::{AggSpec, BuildPathPart, Op, Program, binary_code, func, unary_code};
 
 /// Register/variable context for the row currently being compiled.
@@ -1999,6 +1999,8 @@ impl Codegen {
                     let reg = self.compile_expr(value, ctx)?;
                     pairs.push((key.clone(), reg));
                 }
+                // Every value is still evaluated; a repeated key keeps the last.
+                let pairs = last_value_per_key(pairs);
                 self.emit(Op::BuildMap { dest, pairs });
             }
             Expr::MapProjection {
@@ -2175,7 +2177,7 @@ fn constant_value(expr: &Expr) -> Option<Value> {
                 ))
             })
             .collect::<Option<Vec<_>>>()
-            .map(|entries| Value::Map(entries.into())),
+            .map(|entries| Value::Map(last_value_per_key(entries).into())),
         _ => None,
     }
 }

@@ -65,6 +65,10 @@ pub struct Database {
     schema_fingerprint: SchemaFingerprint,
     /// Bumped on every catalog reload; see [`Database::schema_version`].
     schema_version: u64,
+    /// Set when a statement failed inside the open write transaction after
+    /// it may have written: its partial changes cannot be undone alone, so
+    /// the transaction can only roll back.
+    txn_failed: bool,
 }
 
 /// The header fields that move when the catalog changes, the counterpart of
@@ -265,6 +269,7 @@ impl Database {
             deleted_nodes: std::collections::HashSet::new(),
             deleted_edges: std::collections::HashMap::new(),
             sort_memory: DEFAULT_SORT_MEMORY,
+            txn_failed: false,
         }
     }
 
@@ -362,6 +367,7 @@ impl Database {
     /// other connections, so the transaction builds on the current trees.
     pub fn begin_write(&mut self) -> Result<()> {
         self.pager.begin_write()?;
+        self.txn_failed = false;
         if let Err(err) = self.refresh_if_stale() {
             let _ = self.pager.rollback();
             return Err(err);
@@ -422,7 +428,19 @@ impl Database {
     /// Commit the active write transaction, persisting tree roots. A failed
     /// commit rolls the transaction back before returning its error, so the
     /// file and the lock are never left mid-transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Misuse` after rolling back when a statement failed inside
+    /// the transaction (see [`Self::mark_txn_failed`]), and the pager's error
+    /// when writing the commit fails.
     pub fn commit(&mut self) -> Result<()> {
+        if self.txn_failed && self.pager.in_write_txn() {
+            self.rollback()?;
+            return Err(Error::misuse(
+                "the transaction was rolled back because a statement in it failed",
+            ));
+        }
         let committed = self.commit_inner();
         if committed.is_err() && self.pager.in_write_txn() {
             let _ = self.rollback();
@@ -455,7 +473,21 @@ impl Database {
     /// Roll back the active write transaction and reload in-memory state.
     pub fn rollback(&mut self) -> Result<()> {
         self.pager.rollback()?;
+        self.txn_failed = false;
         self.reload()
+    }
+
+    /// Doom the open write transaction after a statement in it failed once
+    /// it may have written: a commit then rolls back instead. Does nothing
+    /// outside a write transaction.
+    pub fn mark_txn_failed(&mut self) {
+        self.txn_failed = self.pager.in_write_txn();
+    }
+
+    /// Whether the open write transaction can only roll back; see
+    /// [`Self::mark_txn_failed`].
+    pub fn txn_failed(&self) -> bool {
+        self.txn_failed && self.pager.in_write_txn()
     }
 
     /// Run `f` inside a write transaction, committing on success.
@@ -525,11 +557,9 @@ impl Database {
         let mut labels = labels.to_vec();
         labels.sort_unstable();
         labels.dedup();
+        let props = normalize_props(props)?;
         check_node_existence(self.schema(), &labels, &props)?;
-        let record = NodeRecord {
-            labels,
-            props: normalize_props(props)?,
-        };
+        let record = NodeRecord { labels, props };
         let id = self.pager.update_header(|header| {
             let id = header.next_node_id;
             header.next_node_id += 1;
@@ -593,12 +623,13 @@ impl Database {
         dst: u64,
         props: Vec<(u32, Value)>,
     ) -> Result<u64> {
+        let props = normalize_props(props)?;
         check_edge_existence(self.schema(), edge_type, &props)?;
         let record = EdgeRecord {
             edge_type,
             src,
             dst,
-            props: normalize_props(props)?,
+            props,
         };
         let id = self.pager.update_header(|header| {
             let id = header.next_edge_id;
@@ -2191,9 +2222,10 @@ impl Database {
                 format!("node {node_id} does not exist"),
             ));
         };
+        let props = normalize_props(props)?;
         check_node_existence(self.schema(), &record.labels, &props)?;
         self.unindex_node(&record, node_id)?;
-        record.props = normalize_props(props)?;
+        record.props = props;
         let key_bytes = node_id.to_be_bytes();
         self.nodes.delete(&mut self.pager, &key_bytes)?;
         self.nodes
@@ -2218,9 +2250,10 @@ impl Database {
                 format!("edge {edge_id} does not exist"),
             ));
         };
+        let props = normalize_props(props)?;
         check_edge_existence(self.schema(), record.edge_type, &props)?;
         self.unindex_edge(&record, edge_id)?;
-        record.props = normalize_props(props)?;
+        record.props = props;
         let key_bytes = edge_id.to_be_bytes();
         self.edges.delete(&mut self.pager, &key_bytes)?;
         self.edges
@@ -2639,16 +2672,22 @@ fn missing_property(schema: &Schema, object: &str, key_id: u32) -> Error {
     ))
 }
 
-fn normalize_props(props: Vec<(u32, Value)>) -> Result<Vec<(u32, Value)>> {
+fn normalize_props(mut props: Vec<(u32, Value)>) -> Result<Vec<(u32, Value)>> {
     for (_, value) in &props {
         validate_property_value(value)?;
     }
-    let mut props: Vec<(u32, Value)> = props
-        .into_iter()
-        .filter(|(_, value)| !value.is_null())
-        .collect();
+    // The sort is stable, so the last of a repeated key ends its run and
+    // wins, as a later assignment would; a null winner removes the key.
     props.sort_by_key(|(key, _)| *key);
-    Ok(props)
+    let mut unique: Vec<(u32, Value)> = Vec::with_capacity(props.len());
+    for (key, value) in props {
+        match unique.last_mut() {
+            Some((last, slot)) if *last == key => *slot = value,
+            _ => unique.push((key, value)),
+        }
+    }
+    unique.retain(|(_, value)| !value.is_null());
+    Ok(unique)
 }
 
 /// Property values may be primitives or flat lists of primitives; entity
