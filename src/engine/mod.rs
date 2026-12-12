@@ -22,7 +22,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
 
-use crate::btree::{Btree, Cursor, TreeKind};
+use crate::btree::{Btree, Cursor, LeafHint, TreeKind};
 
 use crate::catalog::{Catalog, FulltextIndexDef, IndexKind, NodeIndexDef, Schema};
 use crate::cypher::{DdlConstraintKind, DdlEntity, DdlStatement};
@@ -32,7 +32,7 @@ use crate::fulltext::{
     posting_node, term_prefix,
 };
 use crate::matrix::{ANY_TYPE, Direction, FragmentKey, FragmentStore};
-use crate::pager::{DatabaseHeader, Pager};
+use crate::pager::{DatabaseHeader, PageNo, Pager};
 use crate::record::types::CypherType;
 use crate::record::{
     EdgeRecord, NodeRecord, Value, decimal_to_float, decimal_to_int, encode_index_key,
@@ -69,6 +69,9 @@ pub struct Database {
     /// it may have written: its partial changes cannot be undone alone, so
     /// the transaction can only roll back.
     txn_failed: bool,
+    /// The node and relationship leaves record reads last visited.
+    node_hint: LeafHint,
+    edge_hint: LeafHint,
 }
 
 /// The header fields that move when the catalog changes, the counterpart of
@@ -270,6 +273,8 @@ impl Database {
             deleted_edges: std::collections::HashMap::new(),
             sort_memory: DEFAULT_SORT_MEMORY,
             txn_failed: false,
+            node_hint: LeafHint::default(),
+            edge_hint: LeafHint::default(),
         }
     }
 
@@ -529,18 +534,86 @@ impl Database {
 
     /// Read a node record.
     pub fn get_node(&mut self, node_id: u64) -> Result<Option<NodeRecord>> {
-        match self.nodes.get(&mut self.pager, &node_id.to_be_bytes())? {
-            Some(bytes) => Ok(Some(NodeRecord::decode(&bytes)?)),
-            None => Ok(None),
-        }
+        self.nodes.get_hinted(
+            &mut self.pager,
+            node_id,
+            &mut self.node_hint,
+            NodeRecord::decode,
+        )
     }
 
     /// Read an edge record.
     pub fn get_edge(&mut self, edge_id: u64) -> Result<Option<EdgeRecord>> {
-        match self.edges.get(&mut self.pager, &edge_id.to_be_bytes())? {
-            Some(bytes) => Ok(Some(EdgeRecord::decode(&bytes)?)),
-            None => Ok(None),
-        }
+        self.edges.get_hinted(
+            &mut self.pager,
+            edge_id,
+            &mut self.edge_hint,
+            EdgeRecord::decode,
+        )
+    }
+
+    /// One property of a node, read in place from its record without
+    /// decoding the labels or the other properties.
+    ///
+    /// # Arguments
+    ///
+    /// * `node_id` - The node
+    /// * `key_id` - The property key
+    ///
+    /// # Returns
+    ///
+    /// The value, or `None` when the node or the property does not exist
+    ///
+    /// # Errors
+    ///
+    /// Propagates storage errors and corrupt records.
+    pub fn node_property(&mut self, node_id: u64, key_id: u32) -> Result<Option<Value>> {
+        let found =
+            self.nodes
+                .get_hinted(&mut self.pager, node_id, &mut self.node_hint, |bytes| {
+                    NodeRecord::property_in(bytes, key_id)
+                })?;
+        Ok(found.flatten())
+    }
+
+    /// One property of a relationship, read in place from its record (see
+    /// [`Self::node_property`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `edge_id` - The relationship
+    /// * `key_id` - The property key
+    ///
+    /// # Returns
+    ///
+    /// The value, or `None` when the relationship or the property does not
+    /// exist
+    ///
+    /// # Errors
+    ///
+    /// Propagates storage errors and corrupt records.
+    pub fn edge_property(&mut self, edge_id: u64, key_id: u32) -> Result<Option<Value>> {
+        let found =
+            self.edges
+                .get_hinted(&mut self.pager, edge_id, &mut self.edge_hint, |bytes| {
+                    EdgeRecord::property_in(bytes, key_id)
+                })?;
+        Ok(found.flatten())
+    }
+
+    /// Whether a node carries a label, read from its record without
+    /// decoding its properties; false when the node does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Propagates storage errors and corrupt records.
+    pub fn node_has_label(&mut self, node_id: u64, label_id: u32) -> Result<bool> {
+        let found =
+            self.nodes
+                .get_hinted(&mut self.pager, node_id, &mut self.node_hint, |bytes| {
+                    NodeRecord::has_label_in(bytes, label_id)
+                })?;
+        Ok(found.unwrap_or(false))
     }
 
     /// Whether a node exists.
@@ -780,9 +853,8 @@ impl Database {
             record.set(key_id, value);
         }
         let key_bytes = node_id.to_be_bytes();
-        self.nodes.delete(&mut self.pager, &key_bytes)?;
         self.nodes
-            .insert(&mut self.pager, &key_bytes, &record.encode())?;
+            .replace(&mut self.pager, &key_bytes, &record.encode())?;
         self.index_node_property(&record, node_id, key_id)?;
         Ok(true)
     }
@@ -809,9 +881,8 @@ impl Database {
             record.set(key_id, value);
         }
         let key_bytes = edge_id.to_be_bytes();
-        self.edges.delete(&mut self.pager, &key_bytes)?;
         self.edges
-            .insert(&mut self.pager, &key_bytes, &record.encode())?;
+            .replace(&mut self.pager, &key_bytes, &record.encode())?;
         self.index_edge_property(&record, edge_id, key_id)?;
         Ok(true)
     }
@@ -2175,9 +2246,8 @@ impl Database {
         record.labels.sort_unstable();
         record.labels.dedup();
         let key_bytes = node_id.to_be_bytes();
-        self.nodes.delete(&mut self.pager, &key_bytes)?;
         self.nodes
-            .insert(&mut self.pager, &key_bytes, &record.encode())?;
+            .replace(&mut self.pager, &key_bytes, &record.encode())?;
         for label in labels {
             let key = FragmentKey::label(*label, node_id);
             self.fragments
@@ -2198,9 +2268,8 @@ impl Database {
         self.unindex_node(&record, node_id)?;
         record.labels.retain(|label| !labels.contains(label));
         let key_bytes = node_id.to_be_bytes();
-        self.nodes.delete(&mut self.pager, &key_bytes)?;
         self.nodes
-            .insert(&mut self.pager, &key_bytes, &record.encode())?;
+            .replace(&mut self.pager, &key_bytes, &record.encode())?;
         for label in labels {
             let key = FragmentKey::label(*label, node_id);
             self.fragments
@@ -2227,9 +2296,8 @@ impl Database {
         self.unindex_node(&record, node_id)?;
         record.props = props;
         let key_bytes = node_id.to_be_bytes();
-        self.nodes.delete(&mut self.pager, &key_bytes)?;
         self.nodes
-            .insert(&mut self.pager, &key_bytes, &record.encode())?;
+            .replace(&mut self.pager, &key_bytes, &record.encode())?;
         self.index_node(&record, node_id)
     }
 
@@ -2255,9 +2323,8 @@ impl Database {
         self.unindex_edge(&record, edge_id)?;
         record.props = props;
         let key_bytes = edge_id.to_be_bytes();
-        self.edges.delete(&mut self.pager, &key_bytes)?;
         self.edges
-            .insert(&mut self.pager, &key_bytes, &record.encode())?;
+            .replace(&mut self.pager, &key_bytes, &record.encode())?;
         self.index_edge(&record, edge_id)
     }
 
@@ -2272,22 +2339,25 @@ impl Database {
 
     fn index_node(&mut self, record: &NodeRecord, node_id: u64) -> Result<()> {
         self.fulltext_sync(record, node_id, None, true)?;
-        let indexes: Vec<_> = self.schema().node_indexes.clone();
-        for index in indexes {
-            if index.label_id == 0 || record.labels.contains(&index.label_id) {
-                self.insert_index_entry(index.id, record, node_id)?;
-            }
-        }
-        Ok(())
+        let entries: IndexEntries = self
+            .schema()
+            .node_indexes
+            .iter()
+            .filter(|def| def.label_id == 0 || record.labels.contains(&def.label_id))
+            .filter_map(|def| node_index_entry(def, record, node_id, true))
+            .collect();
+        self.write_node_index_entries(&entries, true, node_id)
     }
 
     fn unindex_node(&mut self, record: &NodeRecord, node_id: u64) -> Result<()> {
         self.fulltext_sync(record, node_id, None, false)?;
-        let indexes: Vec<_> = self.schema().node_indexes.clone();
-        for index in indexes {
-            self.delete_index_entry(&index, record, node_id)?;
-        }
-        Ok(())
+        let entries: IndexEntries = self
+            .schema()
+            .node_indexes
+            .iter()
+            .filter_map(|def| node_index_entry(def, record, node_id, false))
+            .collect();
+        self.write_node_index_entries(&entries, false, node_id)
     }
 
     fn index_node_property(
@@ -2297,17 +2367,13 @@ impl Database {
         key_id: u32,
     ) -> Result<()> {
         self.fulltext_sync(record, node_id, Some(key_id), true)?;
-        let indexes: Vec<_> = self
+        let entries: IndexEntries = self
             .schema()
             .node_indexes_for_key(key_id)
-            .cloned()
+            .filter(|def| def.label_id == 0 || record.labels.contains(&def.label_id))
+            .filter_map(|def| node_index_entry(def, record, node_id, true))
             .collect();
-        for index in indexes {
-            if index.label_id == 0 || record.labels.contains(&index.label_id) {
-                self.insert_index_entry(index.id, record, node_id)?;
-            }
-        }
-        Ok(())
+        self.write_node_index_entries(&entries, true, node_id)
     }
 
     fn unindex_node_property(
@@ -2317,67 +2383,57 @@ impl Database {
         key_id: u32,
     ) -> Result<()> {
         self.fulltext_sync(record, node_id, Some(key_id), false)?;
-        let indexes: Vec<_> = self
+        let entries: IndexEntries = self
             .schema()
             .node_indexes_for_key(key_id)
-            .cloned()
+            .filter_map(|def| node_index_entry(def, record, node_id, false))
             .collect();
-        for index in indexes {
-            self.delete_index_entry(&index, record, node_id)?;
+        self.write_node_index_entries(&entries, false, node_id)
+    }
+
+    fn write_node_index_entries(
+        &mut self,
+        entries: &[IndexEntry],
+        insert: bool,
+        node_id: u64,
+    ) -> Result<()> {
+        for entry in entries {
+            let root = self.write_index_entry(entry, insert, ("node", node_id))?;
+            self.replace_node_index_root(entry.index_id, root)?;
         }
         Ok(())
     }
 
-    fn insert_index_entry(
+    /// Insert or delete one prepared index entry, returning the index's root
+    /// afterwards. An insert into a unique index first probes for an entry
+    /// with equal values: index keys embed the entity id, so key uniqueness
+    /// alone cannot enforce value uniqueness.
+    fn write_index_entry(
         &mut self,
-        index_id: u32,
-        record: &NodeRecord,
-        node_id: u64,
-    ) -> Result<()> {
-        let def = self
-            .schema()
-            .node_indexes
-            .iter()
-            .find(|index| index.id == index_id)
-            .cloned();
-        let Some(def) = def else {
-            return Ok(());
-        };
-        let Some(prefix) = node_index_prefix(record, &def) else {
-            return Ok(());
-        };
-        let mut tree = Btree::from_root(def.root, TreeKind::Index);
-        // Index keys embed the entity id, so key uniqueness cannot enforce
-        // value uniqueness: probe the value prefixes instead.
-        if def.unique()
-            && self
-                .any_prefix_present(&tree, def.key_ids.iter().filter_map(|key| record.get(*key)))?
+        entry: &IndexEntry,
+        insert: bool,
+        (entity, entity_id): (&str, u64),
+    ) -> Result<PageNo> {
+        let mut tree = Btree::from_root(entry.root, TreeKind::Index);
+        if let Some(pieces) = &entry.probe
+            && equal_key_present(
+                &mut self.pager,
+                &mut tree.cursor(),
+                pieces,
+                &mut Vec::with_capacity(64),
+            )?
         {
             return Err(Error::constraint(format!(
-                "unique index {} violated by node {node_id}",
-                def.id
+                "unique index {} violated by {entity} {entity_id}",
+                entry.index_id
             )));
         }
-        let mut key = prefix;
-        key.extend_from_slice(&node_id.to_be_bytes());
-        tree.insert(&mut self.pager, &key, &[])?;
-        self.replace_node_index_root(index_id, tree.root())
-    }
-
-    fn delete_index_entry(
-        &mut self,
-        def: &NodeIndexDef,
-        record: &NodeRecord,
-        node_id: u64,
-    ) -> Result<()> {
-        let Some(prefix) = node_index_prefix(record, def) else {
-            return Ok(());
-        };
-        let mut key = prefix;
-        key.extend_from_slice(&node_id.to_be_bytes());
-        let mut tree = Btree::from_root(def.root, TreeKind::Index);
-        tree.delete(&mut self.pager, &key)?;
-        self.replace_node_index_root(def.id, tree.root())
+        if insert {
+            tree.insert(&mut self.pager, &entry.key, &[])?;
+        } else {
+            tree.delete(&mut self.pager, &entry.key)?;
+        }
+        Ok(tree.root())
     }
 
     fn replace_node_index_root(&mut self, index_id: u32, root: u32) -> Result<()> {
@@ -2415,21 +2471,24 @@ impl Database {
     }
 
     fn index_edge(&mut self, record: &EdgeRecord, edge_id: u64) -> Result<()> {
-        let indexes: Vec<_> = self.schema().edge_indexes.clone();
-        for index in indexes {
-            if index.type_id == 0 || record.edge_type == index.type_id {
-                self.insert_edge_index_entry(index.id, record, edge_id)?;
-            }
-        }
-        Ok(())
+        let entries: IndexEntries = self
+            .schema()
+            .edge_indexes
+            .iter()
+            .filter(|def| def.type_id == 0 || record.edge_type == def.type_id)
+            .filter_map(|def| edge_index_entry(def, record, edge_id, true))
+            .collect();
+        self.write_edge_index_entries(&entries, true, edge_id)
     }
 
     fn unindex_edge(&mut self, record: &EdgeRecord, edge_id: u64) -> Result<()> {
-        let indexes: Vec<_> = self.schema().edge_indexes.clone();
-        for index in indexes {
-            self.delete_edge_index_entry(&index, record, edge_id)?;
-        }
-        Ok(())
+        let entries: IndexEntries = self
+            .schema()
+            .edge_indexes
+            .iter()
+            .filter_map(|def| edge_index_entry(def, record, edge_id, false))
+            .collect();
+        self.write_edge_index_entries(&entries, false, edge_id)
     }
 
     fn index_edge_property(
@@ -2438,17 +2497,13 @@ impl Database {
         edge_id: u64,
         key_id: u32,
     ) -> Result<()> {
-        let indexes: Vec<_> = self
+        let entries: IndexEntries = self
             .schema()
             .edge_indexes_for_key(key_id)
-            .cloned()
+            .filter(|def| def.type_id == 0 || record.edge_type == def.type_id)
+            .filter_map(|def| edge_index_entry(def, record, edge_id, true))
             .collect();
-        for index in indexes {
-            if index.type_id == 0 || record.edge_type == index.type_id {
-                self.insert_edge_index_entry(index.id, record, edge_id)?;
-            }
-        }
-        Ok(())
+        self.write_edge_index_entries(&entries, true, edge_id)
     }
 
     fn unindex_edge_property(
@@ -2457,82 +2512,25 @@ impl Database {
         edge_id: u64,
         key_id: u32,
     ) -> Result<()> {
-        let indexes: Vec<_> = self
+        let entries: IndexEntries = self
             .schema()
             .edge_indexes_for_key(key_id)
-            .cloned()
+            .filter_map(|def| edge_index_entry(def, record, edge_id, false))
             .collect();
-        for index in indexes {
-            self.delete_edge_index_entry(&index, record, edge_id)?;
+        self.write_edge_index_entries(&entries, false, edge_id)
+    }
+
+    fn write_edge_index_entries(
+        &mut self,
+        entries: &[IndexEntry],
+        insert: bool,
+        edge_id: u64,
+    ) -> Result<()> {
+        for entry in entries {
+            let root = self.write_index_entry(entry, insert, ("edge", edge_id))?;
+            self.replace_edge_index_root(entry.index_id, root)?;
         }
         Ok(())
-    }
-
-    fn insert_edge_index_entry(
-        &mut self,
-        index_id: u32,
-        record: &EdgeRecord,
-        edge_id: u64,
-    ) -> Result<()> {
-        let def = self
-            .schema()
-            .edge_indexes
-            .iter()
-            .find(|index| index.id == index_id)
-            .cloned();
-        let Some(def) = def else {
-            return Ok(());
-        };
-        let Some(prefix) = edge_index_prefix(record, &def) else {
-            return Ok(());
-        };
-        let mut tree = Btree::from_root(def.root, TreeKind::Index);
-        if def.unique()
-            && self
-                .any_prefix_present(&tree, def.key_ids.iter().filter_map(|key| record.get(*key)))?
-        {
-            return Err(Error::constraint(format!(
-                "unique index {} violated by edge {edge_id}",
-                def.id
-            )));
-        }
-        let mut key = prefix;
-        key.extend_from_slice(&edge_id.to_be_bytes());
-        tree.insert(&mut self.pager, &key, &[])?;
-        self.replace_edge_index_root(index_id, tree.root())
-    }
-
-    /// Whether `tree` holds an entry whose values equal `values` under
-    /// Cypher equality (so `1` matches an entry stored for `1.0`, and
-    /// `[1, 2]` one stored for `[1.0m, 2]`).
-    fn any_prefix_present<'v>(
-        &mut self,
-        tree: &Btree,
-        values: impl Iterator<Item = &'v Value>,
-    ) -> Result<bool> {
-        let pieces = probe_pieces(values);
-        equal_key_present(
-            &mut self.pager,
-            &mut tree.cursor(),
-            &pieces,
-            &mut Vec::with_capacity(64),
-        )
-    }
-
-    fn delete_edge_index_entry(
-        &mut self,
-        def: &crate::catalog::EdgeIndexDef,
-        record: &EdgeRecord,
-        edge_id: u64,
-    ) -> Result<()> {
-        let Some(prefix) = edge_index_prefix(record, def) else {
-            return Ok(());
-        };
-        let mut key = prefix;
-        key.extend_from_slice(&edge_id.to_be_bytes());
-        let mut tree = Btree::from_root(def.root, TreeKind::Index);
-        tree.delete(&mut self.pager, &key)?;
-        self.replace_edge_index_root(def.id, tree.root())
     }
 
     fn replace_edge_index_root(&mut self, index_id: u32, root: u32) -> Result<()> {
@@ -2730,6 +2728,59 @@ fn validate_property_value(value: &Value) -> Result<()> {
 
 /// Index key columns for a node: the encoded values of every key column in
 /// order. `None` when a keyed property is missing (the node has no entry).
+/// One entity's entry in one property index, prepared while the schema is
+/// borrowed so that writing it needs no copy of the index definition.
+struct IndexEntry {
+    index_id: u32,
+    root: PageNo,
+    /// The indexed values' key followed by the entity id.
+    key: Vec<u8>,
+    /// For an insert into a unique index: the values to look for first.
+    probe: Option<Vec<ProbePiece>>,
+}
+
+/// The index entries one write touches; rarely more than a couple.
+type IndexEntries = SmallVec<[IndexEntry; 2]>;
+
+/// A node's entry in `def`, or `None` when the node lacks an indexed
+/// property.
+fn node_index_entry(
+    def: &NodeIndexDef,
+    record: &NodeRecord,
+    node_id: u64,
+    insert: bool,
+) -> Option<IndexEntry> {
+    let mut key = node_index_prefix(record, def)?;
+    key.extend_from_slice(&node_id.to_be_bytes());
+    let probe = (insert && def.unique())
+        .then(|| probe_pieces(def.key_ids.iter().filter_map(|key| record.get(*key))));
+    Some(IndexEntry {
+        index_id: def.id,
+        root: def.root,
+        key,
+        probe,
+    })
+}
+
+/// A relationship's entry in `def` (see [`node_index_entry`]).
+fn edge_index_entry(
+    def: &crate::catalog::EdgeIndexDef,
+    record: &EdgeRecord,
+    edge_id: u64,
+    insert: bool,
+) -> Option<IndexEntry> {
+    let mut key = edge_index_prefix(record, def)?;
+    key.extend_from_slice(&edge_id.to_be_bytes());
+    let probe = (insert && def.unique())
+        .then(|| probe_pieces(def.key_ids.iter().filter_map(|key| record.get(*key))));
+    Some(IndexEntry {
+        index_id: def.id,
+        root: def.root,
+        key,
+        probe,
+    })
+}
+
 fn node_index_prefix(record: &NodeRecord, def: &NodeIndexDef) -> Option<Vec<u8>> {
     let mut prefix = Vec::with_capacity(16 * def.key_ids.len());
     for key_id in &def.key_ids {

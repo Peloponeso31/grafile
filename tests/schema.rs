@@ -486,3 +486,78 @@ fn every_duplicate_key_filters_an_index_seek() {
         [["1"]]
     );
 }
+
+#[test]
+fn many_indexes_per_label_and_type_follow_every_kind_of_write() {
+    let mut conn = connection();
+    for ddl in [
+        "CREATE INDEX p_a FOR (n:P) ON (n.a)",
+        "CREATE INDEX p_b FOR (n:P) ON (n.b)",
+        "CREATE INDEX p_ab FOR (n:P) ON (n.a, n.b)",
+        "CREATE CONSTRAINT p_c FOR (n:P) REQUIRE n.c IS UNIQUE",
+        "CREATE INDEX r_w FOR ()-[r:R]-() ON (r.w)",
+        "CREATE CONSTRAINT r_k FOR ()-[r:R]-() REQUIRE r.k IS UNIQUE",
+    ] {
+        conn.execute(ddl).expect(ddl);
+    }
+    conn.execute(
+        "UNWIND range(1, 300) AS i \
+         CREATE (x:P {a: i % 7, b: i % 5, c: i})-[:R {w: i % 3, k: i}]->(:Q {a: i % 7})",
+    )
+    .expect("seed");
+    for write in [
+        // Same-width rewrites, width changes, removals and label moves.
+        "MATCH (n:P) WHERE n.c % 2 = 0 SET n.a = n.a + 1",
+        "MATCH (n:P) WHERE n.c % 3 = 0 SET n.b = 'wide text value ' + n.c",
+        "MATCH (n:P) WHERE n.c % 5 = 0 REMOVE n.a",
+        "MATCH (n:P) WHERE n.c % 11 = 0 REMOVE n:P SET n:Gone",
+        "MATCH (n:Q) WHERE n.a = 3 SET n:P, n.c = 1000 + id(n), n.b = 0",
+        "MATCH (n:P) WHERE n.c % 13 = 0 SET n = {a: 1, b: 2, c: n.c}",
+        "MATCH ()-[r:R]->() WHERE r.k % 2 = 0 SET r.w = r.w + 10",
+        "MATCH ()-[r:R]->() WHERE r.k % 7 = 0 SET r = {w: 'w', k: r.k + 5000}",
+        "MATCH ()-[r:R]->() WHERE r.k % 9 = 0 REMOVE r.w",
+        "MATCH (n:P) WHERE n.c % 17 = 0 DETACH DELETE n",
+    ] {
+        conn.execute(write).expect(write);
+    }
+    // A unique violation rolls back the whole statement.
+    let before = query(&mut conn, "MATCH (n:P) RETURN sum(n.c)");
+    let err = conn
+        .execute("MATCH (n:P) WHERE n.c IN [2, 4] SET n.c = 4")
+        .expect_err("unique");
+    assert_eq!(err.code(), grafile::ErrorCode::Constraint, "{err}");
+    let err = conn
+        .execute("MATCH ()-[r:R]->() WHERE r.k IN [1, 3] SET r.k = 3")
+        .expect_err("unique");
+    assert_eq!(err.code(), grafile::ErrorCode::Constraint, "{err}");
+    assert_eq!(query(&mut conn, "MATCH (n:P) RETURN sum(n.c)"), before);
+    // Each seek agrees with a filtered label or type scan.
+    for (seek, scan) in [
+        (
+            "MATCH (n:P {a: 2}) RETURN count(n)",
+            "MATCH (n) WHERE n:P AND n.a = 2 RETURN count(n)",
+        ),
+        (
+            "MATCH (n:P {b: 0}) RETURN count(n)",
+            "MATCH (n) WHERE n:P AND n.b = 0 RETURN count(n)",
+        ),
+        (
+            "MATCH (n:P {a: 1, b: 2}) RETURN count(n)",
+            "MATCH (n) WHERE n:P AND n.a = 1 AND n.b = 2 RETURN count(n)",
+        ),
+        (
+            "MATCH (n:P {c: 26}) RETURN count(n)",
+            "MATCH (n) WHERE n:P AND n.c = 26 RETURN count(n)",
+        ),
+        (
+            "MATCH ()-[r:R {w: 11}]->() RETURN count(r)",
+            "MATCH ()-[r]->() WHERE type(r) = 'R' AND r.w = 11 RETURN count(r)",
+        ),
+        (
+            "MATCH ()-[r:R {k: 5007}]->() RETURN count(r)",
+            "MATCH ()-[r]->() WHERE type(r) = 'R' AND r.k = 5007 RETURN count(r)",
+        ),
+    ] {
+        assert_eq!(query(&mut conn, seek), query(&mut conn, scan), "{seek}");
+    }
+}

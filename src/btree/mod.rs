@@ -21,9 +21,10 @@ use crate::error::{Error, Result};
 use crate::pager::{PAGE_HEADER_SIZE, PageHeader, PageNo, PageType, Pager};
 
 use page::{
-    OVERFLOW_OVERHEAD, build_interior_cell, build_leaf_cell, cell_child, cell_key, cell_overflow,
-    cell_pointer, cell_size, free_cell_overflow, insert_cell_bytes, raw_cell_key, read_all_cells,
-    read_cell_value, read_u32, rebuild_page, remove_cell_at,
+    CellValue, OVERFLOW_OVERHEAD, build_interior_cell, build_leaf_cell, cell_child, cell_key,
+    cell_overflow, cell_pointer, cell_size, cell_value, free_cell_overflow, insert_cell_bytes,
+    key_at, overwrite_cell_at, raw_cell_key, read_all_cells, read_overflow, read_u32, rebuild_page,
+    remove_cell_at,
 };
 
 pub use cursor::Cursor;
@@ -58,6 +59,39 @@ impl TreeKind {
 pub struct Btree {
     root: PageNo,
     kind: TreeKind,
+}
+
+/// The leaf a table-tree lookup last read, so the next lookup of a nearby
+/// id can skip the descent from the root. Scans look up ascending ids, which
+/// mostly land on the leaf they just read.
+///
+/// The hint is trusted only while the tree keeps its root and the pager's
+/// content epoch has not moved (no page changed since), and only for ids
+/// within the leaf's own first and last keys: in a B+tree no other leaf can
+/// hold such an id.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LeafHint {
+    span: Option<LeafSpan>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LeafSpan {
+    leaf: PageNo,
+    root: PageNo,
+    epoch: u64,
+    first: u64,
+    last: u64,
+}
+
+impl LeafHint {
+    /// The remembered leaf when it is known to be the one for `id`.
+    fn leaf_for(&self, root: PageNo, epoch: u64, id: u64) -> Option<PageNo> {
+        self.span
+            .filter(|span| {
+                span.root == root && span.epoch == epoch && (span.first..=span.last).contains(&id)
+            })
+            .map(|span| span.leaf)
+    }
 }
 
 /// Result of a child-page split, propagated upward during insertion.
@@ -99,7 +133,7 @@ impl Btree {
         if !pager.in_write_txn() {
             return Err(Error::misuse("Btree::insert outside a write transaction"));
         }
-        match self.insert_rec(pager, self.root, key, value, false)? {
+        match self.insert_rec(pager, self.root, key, value, false, true)? {
             None => Ok(()),
             Some(split) => {
                 let cell = build_interior_cell(self.kind, self.root, &split.max_left)?;
@@ -262,7 +296,7 @@ impl Btree {
         if !pager.in_write_txn() {
             return Err(Error::misuse("Btree::replace outside a write transaction"));
         }
-        match self.insert_rec(pager, self.root, key, value, true)? {
+        match self.insert_rec(pager, self.root, key, value, true, true)? {
             None => Ok(()),
             Some(split) => {
                 let cell = build_interior_cell(self.kind, self.root, &split.max_left)?;
@@ -287,6 +321,7 @@ impl Btree {
         key: &[u8],
         value: &[u8],
         replace: bool,
+        right_edge: bool,
     ) -> Result<Option<Split>> {
         let (page_type, rightmost) = {
             let page = pager.page(page_no)?;
@@ -294,8 +329,7 @@ impl Btree {
             (header.page_type, header.rightmost)
         };
         if page_type == self.kind.leaf_type() {
-            let pos = leaf_position(pager, page_no, self.kind, key)?;
-            let duplicate = leaf_key_at(pager, page_no, self.kind, pos)? == Some(key.to_vec());
+            let (pos, duplicate) = search_cells(pager.page(page_no)?.data(), self.kind, key)?;
             if duplicate && !replace {
                 return Err(Error::constraint(format!(
                     "duplicate key {}",
@@ -304,12 +338,31 @@ impl Btree {
             }
             let cell = build_leaf_cell(pager, self.kind, key, value)?;
             if duplicate {
-                // Free the old cell and its overflow chain, then reuse the
-                // freed space in the same leaf.
+                // A same-size cell (an update that keeps every field's
+                // width) is written over the old one.
+                if overwrite_cell_at(pager, page_no, self.kind, pos, &cell)? {
+                    return Ok(None);
+                }
+                // Otherwise free the old cell and its overflow chain, then
+                // reuse the freed space in the same leaf.
                 remove_cell_at(pager, page_no, self.kind, pos)?;
             }
             if insert_cell_bytes(pager, page_no, self.kind, pos, &cell)? {
                 return Ok(None);
+            }
+            if right_edge
+                && let Some(max_left) = last_key_if_at_end(pager, page_no, self.kind, pos)?
+            {
+                // Appending past the largest key of the tree (ascending ids):
+                // keep the full leaf and start the next one with the new cell,
+                // like SQLite's quick balance, so append-only trees stay
+                // packed and the split copies nothing.
+                let right_page = pager.alloc_page()?;
+                rebuild_page(pager, right_page, page_type, 0, std::slice::from_ref(&cell))?;
+                return Ok(Some(Split {
+                    max_left,
+                    right_page,
+                }));
             }
             let mut cells = read_all_cells(pager, page_no, self.kind)?;
             cells.insert(pos, cell);
@@ -324,8 +377,13 @@ impl Btree {
             }));
         }
 
-        let (child, is_rightmost, child_idx, divider) = find_child(pager, page_no, self.kind, key)?;
-        let Some(split) = self.insert_rec(pager, child, key, value, replace)? else {
+        let (child, is_rightmost, child_idx) = {
+            let page = pager.page(page_no)?;
+            let data = page.data();
+            child_for(data, &PageHeader::parse(data)?, self.kind, key)?
+        };
+        let child_on_edge = right_edge && is_rightmost;
+        let Some(split) = self.insert_rec(pager, child, key, value, replace, child_on_edge)? else {
             return Ok(None);
         };
         // Materialize the parent cells with the child update applied, then try
@@ -337,6 +395,8 @@ impl Btree {
             cells.push(new_cell);
             (None, Some(split.right_page))
         } else {
+            // The child's old divider now bounds the new right half.
+            let divider = raw_cell_key(&cells[child_idx], self.kind, page_type)?;
             cells[child_idx] = build_interior_cell(self.kind, child, &split.max_left)?;
             let new_cell = build_interior_cell(self.kind, split.right_page, &divider)?;
             (Some((child_idx + 1, new_cell)), None)
@@ -354,16 +414,105 @@ impl Btree {
 
     /// Look up a key, returning its value.
     pub fn get(&self, pager: &mut Pager, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get_with(pager, key, |value| Ok(value.to_vec()))
+    }
+
+    /// Look up a key and pass its value to `read`, which sees the bytes in
+    /// place on the leaf page unless the value spills into overflow pages.
+    /// Reading a field or two of a record this way copies nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The key to look up
+    /// * `read` - Called with the value bytes when the key exists
+    ///
+    /// # Returns
+    ///
+    /// What `read` returned, or `None` when the key is absent
+    ///
+    /// # Errors
+    ///
+    /// Propagates storage and corruption errors, and errors from `read`.
+    pub fn get_with<R>(
+        &self,
+        pager: &mut Pager,
+        key: &[u8],
+        read: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
         let leaf = descend_leaf(pager, self.root, self.kind, key)?;
-        let pos = leaf_position(pager, leaf, self.kind, key)?;
-        if leaf_key_at(pager, leaf, self.kind, pos)? != Some(key.to_vec()) {
-            return Ok(None);
-        }
-        let ptr = {
-            let page = pager.page(leaf)?;
-            cell_pointer(page.data(), pos)?
+        self.read_in_leaf(pager, leaf, key, None, read)
+    }
+
+    /// [`Self::get_with`] for a table tree, starting from the leaf `hint`
+    /// remembers when it covers `id`, and remembering the leaf it reads.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The table key
+    /// * `hint` - The caller's hint for this tree, updated by the lookup
+    /// * `read` - Called with the value bytes when the key exists
+    ///
+    /// # Returns
+    ///
+    /// What `read` returned, or `None` when the key is absent
+    ///
+    /// # Errors
+    ///
+    /// Propagates storage and corruption errors, and errors from `read`.
+    pub fn get_hinted<R>(
+        &self,
+        pager: &mut Pager,
+        id: u64,
+        hint: &mut LeafHint,
+        read: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let key = id.to_be_bytes();
+        let leaf = match hint.leaf_for(self.root, pager.content_epoch(), id) {
+            Some(leaf) => leaf,
+            None => descend_leaf(pager, self.root, self.kind, &key)?,
         };
-        Ok(Some(read_cell_value(pager, leaf, self.kind, ptr)?))
+        self.read_in_leaf(pager, leaf, &key, Some(hint), read)
+    }
+
+    /// Look `key` up in `leaf` (the leaf a descent for it reaches), passing
+    /// its value to `read`; with a `hint`, remember the leaf's key span.
+    fn read_in_leaf<R>(
+        &self,
+        pager: &mut Pager,
+        leaf: PageNo,
+        key: &[u8],
+        hint: Option<&mut LeafHint>,
+        read: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let epoch = pager.content_epoch();
+        let (local, total, first) = {
+            let page = pager.page(leaf)?;
+            let data = page.data();
+            let header = PageHeader::parse(data)?;
+            if let Some(hint) = hint {
+                hint.span = table_span(data, &header, self.kind)?.map(|(first, last)| LeafSpan {
+                    leaf,
+                    root: self.root,
+                    epoch,
+                    first,
+                    last,
+                });
+            }
+            let (pos, found) = search_parsed(data, &header, self.kind, key)?;
+            if !found {
+                return Ok(None);
+            }
+            match cell_value(data, self.kind, header.page_type, cell_pointer(data, pos)?)? {
+                CellValue::Inline(value) => return read(value).map(Some),
+                CellValue::Overflow {
+                    local,
+                    total,
+                    first,
+                } => (local.to_vec(), total, first),
+            }
+        };
+        let value = read_overflow(pager, local, total, first)?;
+        read(&value).map(Some)
     }
 
     /// Whether `key` exists.
@@ -377,8 +526,8 @@ impl Btree {
             return Err(Error::misuse("Btree::delete outside a write transaction"));
         }
         let leaf = descend_leaf(pager, self.root, self.kind, key)?;
-        let pos = leaf_position(pager, leaf, self.kind, key)?;
-        if leaf_key_at(pager, leaf, self.kind, pos)? != Some(key.to_vec()) {
+        let (pos, found) = search_cells(pager.page(leaf)?.data(), self.kind, key)?;
+        if !found {
             return Ok(false);
         }
         remove_cell_at(pager, leaf, self.kind, pos)?;
@@ -564,18 +713,91 @@ fn balance_point(cells: &[Vec<u8>]) -> usize {
     1
 }
 
-/// Position of the first cell with key `>= key`.
-fn leaf_position(pager: &mut Pager, page_no: PageNo, kind: TreeKind, key: &[u8]) -> Result<usize> {
+/// Binary search of a page's cells (leaf keys or interior dividers): the
+/// index of the first cell whose key is `>= key`, and whether that key
+/// equals `key`.
+fn search_cells(data: &[u8], kind: TreeKind, key: &[u8]) -> Result<(usize, bool)> {
+    search_parsed(data, &PageHeader::parse(data)?, kind, key)
+}
+
+/// [`search_cells`] on a page whose header the caller already parsed.
+fn search_parsed(
+    data: &[u8],
+    header: &PageHeader,
+    kind: TreeKind,
+    key: &[u8],
+) -> Result<(usize, bool)> {
+    let count = header.cell_count as usize;
+    let page_type = header.page_type;
+    if let (TreeKind::Table, Ok(target)) = (kind, <[u8; 8]>::try_from(key)) {
+        // Table keys are 8-byte big-endian ids: one integer comparison each
+        // instead of a byte-string comparison.
+        let target = u64::from_be_bytes(target);
+        let offset = match page_type {
+            PageType::TableLeaf => 0,
+            // An interior cell starts with its child page number.
+            PageType::TableInterior => 4,
+            other => {
+                return Err(Error::corrupt(format!("table search on a {other:?} page")));
+            }
+        };
+        let id_at = |index: usize| -> Result<u64> {
+            let start = cell_pointer(data, index)? + offset;
+            data.get(start..start + 8)
+                .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+                .map(u64::from_be_bytes)
+                .ok_or_else(|| Error::corrupt("table key out of page bounds"))
+        };
+        let index = lower_bound(count, |index| Ok(id_at(index)? < target))?;
+        let found = index < count && id_at(index)? == target;
+        return Ok((index, found));
+    }
+    let key_of = |index: usize| key_at(data, kind, page_type, cell_pointer(data, index)?);
+    let index = lower_bound(count, |index| Ok(key_of(index)? < key))?;
+    let found = index < count && key_of(index)? == key;
+    Ok((index, found))
+}
+
+/// The last key of a non-empty page when `pos` is past its last cell.
+fn last_key_if_at_end(
+    pager: &mut Pager,
+    page_no: PageNo,
+    kind: TreeKind,
+    pos: usize,
+) -> Result<Option<Vec<u8>>> {
     let page = pager.page(page_no)?;
     let data = page.data();
-    let header = PageHeader::parse(data)?;
+    let count = PageHeader::parse(data)?.cell_count as usize;
+    if count == 0 || pos != count {
+        return Ok(None);
+    }
+    Ok(Some(
+        cell_key(data, kind, cell_pointer(data, count - 1)?)?.to_vec(),
+    ))
+}
+
+/// The first and last ids of a non-empty table leaf.
+fn table_span(data: &[u8], header: &PageHeader, kind: TreeKind) -> Result<Option<(u64, u64)>> {
     let count = header.cell_count as usize;
-    let mut lo = 0usize;
-    let mut hi = count;
+    if kind != TreeKind::Table || header.page_type != PageType::TableLeaf || count == 0 {
+        return Ok(None);
+    }
+    let id_at = |index: usize| -> Result<u64> {
+        let key = key_at(data, kind, header.page_type, cell_pointer(data, index)?)?;
+        <[u8; 8]>::try_from(key)
+            .map(u64::from_be_bytes)
+            .map_err(|_| Error::corrupt("table key is not eight bytes"))
+    };
+    Ok(Some((id_at(0)?, id_at(count - 1)?)))
+}
+
+/// The first index in `0..count` for which `before` is false, for a
+/// predicate that holds on a prefix of the range.
+fn lower_bound(count: usize, mut before: impl FnMut(usize) -> Result<bool>) -> Result<usize> {
+    let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
-        let mid = (lo + hi) / 2;
-        let ptr = cell_pointer(data, mid)?;
-        if cell_key(data, kind, ptr)? < key {
+        let mid = lo + (hi - lo) / 2;
+        if before(mid)? {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -584,47 +806,26 @@ fn leaf_position(pager: &mut Pager, page_no: PageNo, kind: TreeKind, key: &[u8])
     Ok(lo)
 }
 
-/// Key of the cell at `idx`, or `None` when past the end.
-fn leaf_key_at(
-    pager: &mut Pager,
-    page_no: PageNo,
-    kind: TreeKind,
-    idx: usize,
-) -> Result<Option<Vec<u8>>> {
-    let page = pager.page(page_no)?;
-    let data = page.data();
-    let header = PageHeader::parse(data)?;
-    if idx >= header.cell_count as usize {
-        return Ok(None);
-    }
-    let ptr = cell_pointer(data, idx)?;
-    Ok(Some(cell_key(data, kind, ptr)?.to_vec()))
-}
-
-/// Descend to the leaf that would contain `key`.
+/// Descend to the leaf that would contain `key`, reading each page once.
 fn descend_leaf(pager: &mut Pager, root: PageNo, kind: TreeKind, key: &[u8]) -> Result<PageNo> {
     let mut page_no = root;
     loop {
-        let (page_type, rightmost) = {
-            let page = pager.page(page_no)?;
-            let header = page.header()?;
-            (header.page_type, header.rightmost)
-        };
-        if page_type == kind.leaf_type() {
+        let page = pager.page(page_no)?;
+        let data = page.data();
+        let header = PageHeader::parse(data)?;
+        if header.page_type == kind.leaf_type() {
             return Ok(page_no);
         }
-        if page_type != kind.interior_type() {
+        if header.page_type != kind.interior_type() {
             return Err(Error::corrupt(format!(
-                "expected interior page, found {page_type:?} at page {page_no}"
+                "expected interior page, found {:?} at page {page_no}",
+                header.page_type
             )));
         }
-        let (child, is_rightmost, _, _) = find_child(pager, page_no, kind, key)?;
-        page_no = if is_rightmost { rightmost } else { child };
+        page_no = child_for(data, &header, kind, key)?.0;
     }
 }
 
-/// Find the child to descend into for `key`:
-/// `(child, is_rightmost, cell_index, divider_key)`.
 /// Size of an interior cell for `key` (see `build_interior_cell`): child
 /// page number, plus a length prefix for index keys.
 fn interior_cell_len(kind: TreeKind, key: &[u8]) -> usize {
@@ -642,34 +843,19 @@ fn last_key(cells: &[Vec<u8>], kind: TreeKind, page_type: PageType) -> Result<Ve
     raw_cell_key(last, kind, page_type)
 }
 
-fn find_child(
-    pager: &mut Pager,
-    page_no: PageNo,
+/// The child of an interior page to descend into for `key`:
+/// `(child, is_rightmost, cell_index)`.
+fn child_for(
+    data: &[u8],
+    header: &PageHeader,
     kind: TreeKind,
     key: &[u8],
-) -> Result<(PageNo, bool, usize, Vec<u8>)> {
-    let page = pager.page(page_no)?;
-    let data = page.data();
-    let header = PageHeader::parse(data)?;
-    let count = header.cell_count as usize;
-    let mut lo = 0usize;
-    let mut hi = count;
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let ptr = cell_pointer(data, mid)?;
-        if cell_key(data, kind, ptr)? < key {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    if lo < count {
-        let ptr = cell_pointer(data, lo)?;
-        let child = cell_child(data, ptr)?;
-        let divider = cell_key(data, kind, ptr)?.to_vec();
-        Ok((child, false, lo, divider))
+) -> Result<(PageNo, bool, usize)> {
+    let (index, _) = search_parsed(data, header, kind, key)?;
+    if index < header.cell_count as usize {
+        Ok((cell_child(data, cell_pointer(data, index)?)?, false, index))
     } else {
-        Ok((header.rightmost, true, count, Vec::new()))
+        Ok((header.rightmost, true, index))
     }
 }
 
@@ -1413,5 +1599,167 @@ mod tests {
             tree.integrity_check(&mut pager).expect("integrity");
             pager.commit().expect("commit");
         }
+    }
+
+    /// A table tree of `count` keys with 100-byte values: many leaves.
+    fn hinted_model(pager: &mut Pager, count: u64) -> (Btree, BTreeMap<u64, Vec<u8>>) {
+        let mut tree = Btree::create(pager, TreeKind::Table).expect("create");
+        let mut model = BTreeMap::new();
+        for id in (0..count).map(|index| index * 3) {
+            let value = vec![(id % 251) as u8; 100];
+            tree.insert(pager, &id.to_be_bytes(), &value)
+                .expect("insert");
+            model.insert(id, value);
+        }
+        (tree, model)
+    }
+
+    /// Every hinted lookup over `ids` answers what the model holds.
+    fn assert_hinted_reads(
+        pager: &mut Pager,
+        tree: &Btree,
+        hint: &mut LeafHint,
+        model: &BTreeMap<u64, Vec<u8>>,
+        ids: impl Iterator<Item = u64>,
+    ) {
+        for id in ids {
+            let found = tree
+                .get_hinted(pager, id, hint, |bytes| Ok(bytes.to_vec()))
+                .expect("hinted get");
+            assert_eq!(found.as_ref(), model.get(&id), "id {id}");
+        }
+    }
+
+    #[test]
+    fn hinted_lookups_follow_writes_rollbacks_and_gaps() {
+        let mut pager = test_pager();
+        pager.begin_write().expect("begin");
+        let (mut tree, mut model) = hinted_model(&mut pager, 2000);
+        pager.commit().expect("commit");
+        let mut hint = LeafHint::default();
+        // Ascending, descending and strided reads, including the absent
+        // ids between and beyond the stored ones.
+        assert_hinted_reads(&mut pager, &tree, &mut hint, &model, 0..6010);
+        assert_hinted_reads(&mut pager, &tree, &mut hint, &model, (0..6010).rev());
+        assert_hinted_reads(&mut pager, &tree, &mut hint, &model, (0..6010).step_by(97));
+
+        // Writes between reads: in-place updates, resized values that move
+        // cells, deletions that empty whole leaves, and splits.
+        pager.begin_write().expect("begin");
+        for id in (0u64..6000).step_by(3) {
+            assert_hinted_reads(
+                &mut pager,
+                &tree,
+                &mut hint,
+                &model,
+                [id, id + 3].into_iter(),
+            );
+            let value = match id % 4 {
+                0 => vec![1u8; 100],
+                1 => vec![2u8; 300],
+                _ => {
+                    tree.delete(&mut pager, &id.to_be_bytes()).expect("delete");
+                    model.remove(&id);
+                    continue;
+                }
+            };
+            tree.replace(&mut pager, &id.to_be_bytes(), &value)
+                .expect("replace");
+            model.insert(id, value);
+        }
+        for id in 6000u64..6400 {
+            tree.insert(&mut pager, &id.to_be_bytes(), &[7u8; 50])
+                .expect("insert");
+            model.insert(id, vec![7u8; 50]);
+            assert_hinted_reads(
+                &mut pager,
+                &tree,
+                &mut hint,
+                &model,
+                [id - 1, id].into_iter(),
+            );
+        }
+        assert_hinted_reads(&mut pager, &tree, &mut hint, &model, 0..6410);
+        pager.commit().expect("commit");
+
+        // A rollback restores the committed pages under the same root.
+        let committed = model.clone();
+        pager.begin_write().expect("begin");
+        for id in (0u64..3000).step_by(3) {
+            tree.replace(&mut pager, &id.to_be_bytes(), &[9u8; 100])
+                .expect("replace");
+            model.insert(id, vec![9u8; 100]);
+        }
+        assert_hinted_reads(&mut pager, &tree, &mut hint, &model, 0..3000);
+        pager.rollback().expect("rollback");
+        assert_hinted_reads(&mut pager, &tree, &mut hint, &committed, 0..3000);
+    }
+
+    /// Scan a tree with a cursor, returning its keys and values in order.
+    fn scan_all(pager: &mut Pager, tree: &Btree) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut cursor = tree.cursor();
+        let mut rows = Vec::new();
+        let mut ok = cursor.first(pager).expect("first");
+        while ok {
+            let value = cursor.value(pager).expect("value");
+            rows.push((cursor.key().to_vec(), value));
+            ok = cursor.next(pager).expect("next");
+        }
+        rows
+    }
+
+    #[test]
+    fn ascending_appends_pack_leaves_and_accept_later_gap_inserts() {
+        let mut pager = test_pager();
+        pager.begin_write().expect("begin");
+        let mut table = Btree::create(&mut pager, TreeKind::Table).expect("create");
+        let mut index = Btree::create(&mut pager, TreeKind::Index).expect("create");
+        let mut table_model = BTreeMap::new();
+        let mut index_model = BTreeMap::new();
+        // Even ids only, so gaps remain; every 500th value overflows its leaf.
+        for id in (0u64..6000).step_by(2) {
+            let value = if id % 500 == 0 {
+                vec![(id % 251) as u8; 5000]
+            } else {
+                vec![(id % 251) as u8; 100]
+            };
+            table
+                .insert(&mut pager, &id.to_be_bytes(), &value)
+                .expect("append");
+            table_model.insert(id.to_be_bytes().to_vec(), value);
+            let key = format!("k{id:08}{}", "x".repeat((id % 97) as usize)).into_bytes();
+            index.insert(&mut pager, &key, &[]).expect("append");
+            index_model.insert(key, Vec::new());
+        }
+        let packed = table.integrity_check(&mut pager).expect("clean table");
+        index.integrity_check(&mut pager).expect("clean index");
+        // About 35 hundred-byte cells fit a 4 KiB leaf: 3000 appends need
+        // about 86 leaves when full, about twice that if split in halves.
+        assert!(
+            packed.pages < 110,
+            "append-only leaves not packed: {packed:?}"
+        );
+        // Inserts into the full leaves split them in the ordinary way.
+        for id in (1u64..6000).step_by(6) {
+            let value = vec![7u8; 100];
+            table
+                .insert(&mut pager, &id.to_be_bytes(), &value)
+                .expect("gap insert");
+            table_model.insert(id.to_be_bytes().to_vec(), value);
+            let key = format!("k{id:08}").into_bytes();
+            index.insert(&mut pager, &key, &[]).expect("gap insert");
+            index_model.insert(key, Vec::new());
+        }
+        table
+            .integrity_check(&mut pager)
+            .expect("clean table after gaps");
+        index
+            .integrity_check(&mut pager)
+            .expect("clean index after gaps");
+        let expected: Vec<_> = table_model.into_iter().collect();
+        assert_eq!(scan_all(&mut pager, &table), expected);
+        let expected: Vec<_> = index_model.into_iter().collect();
+        assert_eq!(scan_all(&mut pager, &index), expected);
+        pager.commit().expect("commit");
     }
 }

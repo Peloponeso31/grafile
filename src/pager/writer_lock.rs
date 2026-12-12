@@ -25,22 +25,22 @@ fn registry() -> &'static Mutex<HashMap<Key, Arc<PathClaim>>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Normalize a path for the registry; falls back to the literal path for
-/// in-memory VFS paths that do not exist on the real filesystem.
-fn key(namespace: usize, path: &Path) -> Key {
-    (
-        namespace,
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
-    )
+/// Normalize a database path into its registry key, once per connection:
+/// resolving it costs several system calls. Falls back to the literal path
+/// for in-memory VFS paths that do not exist on the real filesystem.
+pub(crate) fn registry_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Claim the writer slot for `path` in `namespace`, failing with `Busy` when
-/// another handle in this process holds it.
+/// Claim the writer slot for `path` (as [`registry_path`] normalized it) in
+/// `namespace`, failing with `Busy` when another handle in this process
+/// holds it.
 pub(crate) fn claim(namespace: usize, path: &Path) -> Result<Arc<PathClaim>> {
     let mut registry = registry()
         .lock()
         .map_err(|_| Error::internal("writer registry poisoned"))?;
-    let claim = registry.entry(key(namespace, path)).or_default().clone();
+    let key: Key = (namespace, path.to_path_buf());
+    let claim = registry.entry(key).or_default().clone();
     claim
         .claimed
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

@@ -1529,30 +1529,14 @@ impl<'a> Executor<'a> {
                         .map(|(_, value)| value.clone())
                         .unwrap_or(Value::Null),
                     // Dynamic property access: `n[key]` / `r[key]`.
-                    (Value::Node(id), Value::Text(key)) => {
-                        let key_id = self.db.property_key_id(&key);
-                        key_id
-                            .and_then(|key_id| {
-                                self.db
-                                    .get_node(id)
-                                    .ok()
-                                    .flatten()
-                                    .and_then(|record| record.get(key_id).cloned())
-                            })
-                            .unwrap_or(Value::Null)
-                    }
-                    (Value::Edge(id), Value::Text(key)) => {
-                        let key_id = self.db.property_key_id(&key);
-                        key_id
-                            .and_then(|key_id| {
-                                self.db
-                                    .get_edge(id)
-                                    .ok()
-                                    .flatten()
-                                    .and_then(|record| record.get(key_id).cloned())
-                            })
-                            .unwrap_or(Value::Null)
-                    }
+                    (Value::Node(id), Value::Text(key)) => match self.db.property_key_id(&key) {
+                        Some(key_id) => self.db.node_property(id, key_id)?.unwrap_or(Value::Null),
+                        None => Value::Null,
+                    },
+                    (Value::Edge(id), Value::Text(key)) => match self.db.property_key_id(&key) {
+                        Some(key_id) => self.db.edge_property(id, key_id)?.unwrap_or(Value::Null),
+                        None => Value::Null,
+                    },
                     (Value::List(_), other) => {
                         return Err(Error::type_error(format!(
                             "list index must be an integer, got {}",
@@ -1656,11 +1640,7 @@ impl<'a> Executor<'a> {
                             ));
                         }
                         match key {
-                            Some(key) => self
-                                .db
-                                .get_node(id)?
-                                .and_then(|record| record.get(key).cloned())
-                                .unwrap_or(Value::Null),
+                            Some(key) => self.db.node_property(id, key)?.unwrap_or(Value::Null),
                             None => Value::Null,
                         }
                     }
@@ -1672,11 +1652,7 @@ impl<'a> Executor<'a> {
                             ));
                         }
                         match key {
-                            Some(key) => self
-                                .db
-                                .get_edge(id)?
-                                .and_then(|record| record.get(key).cloned())
-                                .unwrap_or(Value::Null),
+                            Some(key) => self.db.edge_property(id, key)?.unwrap_or(Value::Null),
                             None => Value::Null,
                         }
                     }
@@ -1731,15 +1707,10 @@ impl<'a> Executor<'a> {
             Op::HasLabel { node, label, dest } => {
                 let value = self.reg_value(*node)?;
                 let result = match value {
-                    Value::Node(id) => {
-                        let label_id = self.resolve_label(*label)?;
-                        self.db
-                            .get_node(id)?
-                            .map(|record| {
-                                label_id.is_some_and(|label| record.labels.contains(&label))
-                            })
-                            .unwrap_or(false)
-                    }
+                    Value::Node(id) => match self.resolve_label(*label)? {
+                        Some(label_id) => self.db.node_has_label(id, label_id)?,
+                        None => false,
+                    },
                     // A label predicate on a relationship tests its type.
                     Value::Edge(id) => {
                         let Value::Text(name) = &self.program.constants[*label as usize] else {
@@ -2546,16 +2517,12 @@ impl<'a> Executor<'a> {
             // Property access on a null binding (an optional match that
             // missed) is null, not an error.
             Reg::Value(Value::Null) => Ok(Value::Null),
-            Reg::Node(id) | Reg::Value(Value::Node(id)) => Ok(self
-                .db
-                .get_node(id)?
-                .and_then(|record| record.get(key).cloned())
-                .unwrap_or(Value::Null)),
-            Reg::Edge(id) | Reg::Value(Value::Edge(id)) => Ok(self
-                .db
-                .get_edge(id)?
-                .and_then(|record| record.get(key).cloned())
-                .unwrap_or(Value::Null)),
+            Reg::Node(id) | Reg::Value(Value::Node(id)) => {
+                Ok(self.db.node_property(id, key)?.unwrap_or(Value::Null))
+            }
+            Reg::Edge(id) | Reg::Value(Value::Edge(id)) => {
+                Ok(self.db.edge_property(id, key)?.unwrap_or(Value::Null))
+            }
             other => Err(Error::type_error(format!(
                 "property access on {}",
                 other.to_value().type_name()

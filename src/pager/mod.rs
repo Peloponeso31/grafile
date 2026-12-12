@@ -141,6 +141,8 @@ pub struct Pager {
     vfs: Arc<dyn Vfs>,
     file: Box<dyn File>,
     path: PathBuf,
+    /// `path` normalized for the process-wide writer registry.
+    writer_key: PathBuf,
     journal_path: PathBuf,
     header: DatabaseHeader,
     header_dirty: bool,
@@ -161,6 +163,10 @@ pub struct Pager {
     /// Bumped whenever the file changed under this connection (another
     /// connection committed, or a crashed writer's journal was replayed).
     data_version: u64,
+    /// Bumped whenever any cached page may change contents (a write, an
+    /// allocation, a transaction's end or a cache reload), so layers above
+    /// can trust what they remember about pages while it stays put.
+    content_epoch: u64,
     /// How long a lock request retries while another connection holds it.
     busy_timeout: Duration,
 }
@@ -186,6 +192,7 @@ impl Pager {
             vfs,
             file,
             path: path.to_path_buf(),
+            writer_key: writer_lock::registry_path(path),
             journal_path: journal_path(path),
             page_size: header.page_size as usize,
             header,
@@ -199,6 +206,7 @@ impl Pager {
             writer_claim: None,
             txn_generation: 0,
             data_version: 0,
+            content_epoch: 0,
             busy_timeout: Duration::ZERO,
         };
         pager.insert_clean(1, page_one.into_boxed_slice());
@@ -246,6 +254,7 @@ impl Pager {
             vfs,
             file,
             path: path.to_path_buf(),
+            writer_key: writer_lock::registry_path(path),
             journal_path: jpath,
             page_size: page_one.len(),
             header,
@@ -259,6 +268,7 @@ impl Pager {
             writer_claim: None,
             txn_generation: 0,
             data_version: 0,
+            content_epoch: 0,
             busy_timeout,
         };
         pager.insert_clean(1, page_one.into_boxed_slice());
@@ -371,6 +381,12 @@ impl Pager {
     /// Whether a write transaction is active.
     pub fn in_write_txn(&self) -> bool {
         self.txn.is_some()
+    }
+
+    /// Counter bumped whenever a cached page may have changed: while it
+    /// holds still, every page reads as it did.
+    pub fn content_epoch(&self) -> u64 {
+        self.content_epoch
     }
 
     /// Counter bumped when a write transaction begins or ends.
@@ -504,6 +520,7 @@ impl Pager {
     /// Discard every cached page and reload page 1 from disk.
     fn invalidate_cache(&mut self) -> Result<()> {
         self.data_version = self.data_version.wrapping_add(1);
+        self.content_epoch = self.content_epoch.wrapping_add(1);
         self.cache.clear();
         self.clean_lru.clear();
         self.header_dirty = false;
@@ -701,7 +718,7 @@ impl Pager {
             ));
         }
         let claim = busy::retry_busy(self.busy_timeout, || {
-            writer_lock::claim(self.vfs.namespace_id(), &self.path)
+            writer_lock::claim(self.vfs.namespace_id(), &self.writer_key)
         })?;
         self.writer_claim = Some(claim);
         self.txn_generation = self.txn_generation.wrapping_add(1);
@@ -753,7 +770,9 @@ impl Pager {
             self.lock = LockState::None;
             return Err(err);
         }
-        let salt = uuid::Uuid::new_v4().as_u64_pair().0;
+        // Any value distinct from the previous journal's will do; a seeded
+        // generator avoids an entropy system call per transaction.
+        let salt = fastrand::u64(..);
         self.txn = Some(WriteTxn {
             journal,
             header_snapshot: self.header.clone(),
@@ -823,6 +842,7 @@ impl Pager {
 
     fn finish_txn(&mut self, committed: bool) -> Result<()> {
         let txn = self.txn.take().expect("txn present");
+        self.content_epoch = self.content_epoch.wrapping_add(1);
         let result: Result<()> = (|| {
             if !committed && txn.pages_written {
                 // A commit failed midway: restore the original pages. If the
@@ -868,8 +888,12 @@ impl Pager {
     /// Fetch a page for reading, verifying its checksum.
     pub fn page(&mut self, page_no: u32) -> Result<PageRef<'_>> {
         self.fetch(page_no)?;
-        self.clean_lru.to_back(&page_no);
         let frame = self.cache.get(&page_no).expect("fetched");
+        // Only clean frames are in the LRU; dirty ones stay until the
+        // transaction ends. Consecutive reads of one page skip the relink.
+        if !frame.dirty && self.clean_lru.back() != Some(&page_no) {
+            self.clean_lru.to_back(&page_no);
+        }
         Ok(PageRef {
             data: &frame.data,
             generation: frame.generation,
@@ -880,6 +904,7 @@ impl Pager {
     /// journals the original image on first touch.
     pub fn page_mut(&mut self, page_no: u32) -> Result<&mut [u8]> {
         self.fetch(page_no)?;
+        self.content_epoch = self.content_epoch.wrapping_add(1);
         let txn = self
             .txn
             .as_mut()
@@ -980,6 +1005,7 @@ impl Pager {
             .filter(|count| *count <= u32::MAX as u64)
             .ok_or_else(|| Error::new(ErrorCode::Range, "database reached maximum size"))?;
         self.header.page_count = next;
+        self.content_epoch = self.content_epoch.wrapping_add(1);
         let page_no = next as u32;
         self.cache.insert(
             page_no,

@@ -6,8 +6,9 @@
 //! parent-pointer bookkeeping in the tree.
 
 use super::TreeKind;
-use super::page::{cell_child, cell_key, cell_pointer, read_cell_value};
+use super::page::{cell_child, cell_key, cell_pointer, key_at, read_cell_value};
 use crate::error::{Error, Result};
+use crate::pager::header::PageType;
 use crate::pager::{PageHeader, PageNo, Pager};
 
 /// A positioned iterator over a B+tree.
@@ -136,30 +137,20 @@ impl Cursor {
             self.invalidate();
             return Ok(false);
         };
-        let key = {
-            let page = pager.page(page_no)?;
-            let data = page.data();
-            let header = PageHeader::parse(data)?;
-            if index >= header.cell_count as usize {
-                None
-            } else {
-                let ptr = cell_pointer(data, index)?;
-                Some(cell_key(data, self.kind, ptr)?.to_vec())
-            }
-        };
-        match key {
-            Some(key) => {
-                self.page_no = page_no;
-                self.index = index;
-                self.key = key;
-                self.valid = true;
-                Ok(true)
-            }
-            None => {
-                self.invalidate();
-                Ok(false)
-            }
+        let page = pager.page(page_no)?;
+        let data = page.data();
+        if index >= PageHeader::parse(data)?.cell_count as usize {
+            self.invalidate();
+            return Ok(false);
         }
+        // Reuse the key buffer: scans position once per row.
+        let key = cell_key(data, self.kind, cell_pointer(data, index)?)?;
+        self.key.clear();
+        self.key.extend_from_slice(key);
+        self.page_no = page_no;
+        self.index = index;
+        self.valid = true;
+        Ok(true)
     }
 }
 
@@ -176,7 +167,10 @@ enum Node {
 
 fn fetch_node(pager: &mut Pager, page_no: PageNo, kind: TreeKind) -> Result<Node> {
     let page = pager.page(page_no)?;
-    let header = PageHeader::parse(page.data())?;
+    classify(&PageHeader::parse(page.data())?, page_no, kind)
+}
+
+fn classify(header: &PageHeader, page_no: PageNo, kind: TreeKind) -> Result<Node> {
     let count = header.cell_count as usize;
     match header.page_type {
         t if t == kind.leaf_type() => Ok(Node::Leaf { count }),
@@ -190,22 +184,42 @@ fn fetch_node(pager: &mut Pager, page_no: PageNo, kind: TreeKind) -> Result<Node
     }
 }
 
-/// Binary search over a page's cell keys (leaf keys or interior dividers):
-/// the first index whose key satisfies `pred` (keys are ascending, so the
-/// predicate must be monotone false-then-true).
-fn cell_bound<F>(pager: &mut Pager, page_no: PageNo, kind: TreeKind, pred: F) -> Result<usize>
-where
-    F: Fn(&[u8]) -> bool,
-{
+/// Classify a page and binary-search its cell keys in one read: the node,
+/// and the first index whose key satisfies `leaf` (on a leaf) or `interior`
+/// (on an interior page). Keys are ascending, so each predicate must be
+/// monotone false-then-true.
+fn search_node(
+    pager: &mut Pager,
+    page_no: PageNo,
+    kind: TreeKind,
+    leaf: impl Fn(&[u8]) -> bool,
+    interior: impl Fn(&[u8]) -> bool,
+) -> Result<(Node, usize)> {
     let page = pager.page(page_no)?;
     let data = page.data();
     let header = PageHeader::parse(data)?;
-    let mut lo = 0usize;
-    let mut hi = header.cell_count as usize;
+    let node = classify(&header, page_no, kind)?;
+    let page_type = header.page_type;
+    let index = match node {
+        Node::Leaf { count } => first_matching(data, kind, page_type, count, leaf)?,
+        Node::Interior { count, .. } => first_matching(data, kind, page_type, count, interior)?,
+    };
+    Ok((node, index))
+}
+
+/// Binary search for the first of `count` cells whose key satisfies the
+/// monotone predicate `pred`, or `count` when none does.
+fn first_matching(
+    data: &[u8],
+    kind: TreeKind,
+    page_type: PageType,
+    count: usize,
+    pred: impl Fn(&[u8]) -> bool,
+) -> Result<usize> {
+    let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
-        let mid = (lo + hi) / 2;
-        let ptr = cell_pointer(data, mid)?;
-        if pred(cell_key(data, kind, ptr)?) {
+        let mid = lo + (hi - lo) / 2;
+        if pred(key_at(data, kind, page_type, cell_pointer(data, mid)?)?) {
             hi = mid;
         } else {
             lo = mid + 1;
@@ -282,27 +296,22 @@ fn find_after(
     target: &[u8],
     inclusive: bool,
 ) -> Result<Position> {
-    match fetch_node(pager, page_no, kind)? {
-        Node::Leaf { count } => {
-            let pos = cell_bound(pager, page_no, kind, |key| {
-                if inclusive {
-                    key >= target
-                } else {
-                    key > target
-                }
-            })?;
-            Ok((pos < count).then_some((page_no, pos)))
+    let after = |key: &[u8]| {
+        if inclusive {
+            key >= target
+        } else {
+            key > target
         }
-        Node::Interior { count, rightmost } => {
-            let start = cell_bound(pager, page_no, kind, |divider| divider >= target)?;
-            first_in_children(
-                pager,
-                page_no,
-                start..count,
-                Some(rightmost),
-                &mut |pager, child| find_after(pager, child, kind, target, inclusive),
-            )
-        }
+    };
+    match search_node(pager, page_no, kind, after, |divider| divider >= target)? {
+        (Node::Leaf { count }, pos) => Ok((pos < count).then_some((page_no, pos))),
+        (Node::Interior { count, rightmost }, start) => first_in_children(
+            pager,
+            page_no,
+            start..count,
+            Some(rightmost),
+            &mut |pager, child| find_after(pager, child, kind, target, inclusive),
+        ),
     }
 }
 
@@ -314,19 +323,16 @@ fn find_before(
     target: &[u8],
     inclusive: bool,
 ) -> Result<Position> {
-    match fetch_node(pager, page_no, kind)? {
-        Node::Leaf { .. } => {
-            let pos = cell_bound(pager, page_no, kind, |key| {
-                if inclusive {
-                    key > target
-                } else {
-                    key >= target
-                }
-            })?;
-            Ok(pos.checked_sub(1).map(|last| (page_no, last)))
+    let past = |key: &[u8]| {
+        if inclusive {
+            key > target
+        } else {
+            key >= target
         }
-        Node::Interior { count, rightmost } => {
-            let start = cell_bound(pager, page_no, kind, |divider| divider >= target)?;
+    };
+    match search_node(pager, page_no, kind, past, |divider| divider >= target)? {
+        (Node::Leaf { .. }, pos) => Ok(pos.checked_sub(1).map(|last| (page_no, last))),
+        (Node::Interior { count, rightmost }, start) => {
             if start == count
                 && let Some(found) = find_before(pager, rightmost, kind, target, inclusive)?
             {

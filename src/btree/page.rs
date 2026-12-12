@@ -120,8 +120,18 @@ pub(crate) fn read_all_cells(
 
 /// Key bytes of an interior or leaf cell.
 pub(crate) fn cell_key(data: &[u8], kind: TreeKind, ptr: usize) -> Result<&[u8]> {
-    let page_header = PageHeader::parse(data)?;
-    match (kind, page_header.page_type) {
+    key_at(data, kind, PageHeader::parse(data)?.page_type, ptr)
+}
+
+/// Key bytes of the cell at `ptr` on a page of `page_type`, for callers that
+/// already parsed the page header (binary searches read many keys).
+pub(crate) fn key_at(
+    data: &[u8],
+    kind: TreeKind,
+    page_type: PageType,
+    ptr: usize,
+) -> Result<&[u8]> {
+    match (kind, page_type) {
         (TreeKind::Table, PageType::TableInterior) => data
             .get(ptr + 4..ptr + 4 + TABLE_KEY_LEN)
             .ok_or_else(|| Error::corrupt("table key out of page bounds")),
@@ -168,6 +178,52 @@ pub(crate) fn raw_cell_key(cell: &[u8], kind: TreeKind, page_type: PageType) -> 
     }
 }
 
+/// Where a leaf cell's value lives.
+pub(crate) enum CellValue<'a> {
+    /// The whole value, on the leaf page.
+    Inline(&'a [u8]),
+    /// The value's first bytes, its total length and the first overflow page.
+    Overflow {
+        local: &'a [u8],
+        total: usize,
+        first: PageNo,
+    },
+}
+
+/// The value of the leaf cell at `ptr`, borrowed from the page bytes.
+pub(crate) fn cell_value(
+    data: &[u8],
+    kind: TreeKind,
+    page_type: PageType,
+    ptr: usize,
+) -> Result<CellValue<'_>> {
+    let value_base = match (kind, page_type) {
+        (TreeKind::Table, PageType::TableLeaf) => ptr + TABLE_KEY_LEN,
+        (TreeKind::Index, PageType::IndexLeaf) => {
+            let key_len = read_u16(data, ptr)? as usize;
+            ptr + 2 + key_len
+        }
+        _ => {
+            return Err(Error::internal("cell_value called on a non-leaf cell"));
+        }
+    };
+    let bytes = |start: usize, len: usize| {
+        data.get(start..start + len)
+            .ok_or_else(|| Error::corrupt("cell value extends past end of page"))
+    };
+    let len = read_u32(data, value_base)?;
+    if len & OVERFLOW_FLAG != 0 {
+        let local_len = read_u16(data, value_base + 4)? as usize;
+        Ok(CellValue::Overflow {
+            local: bytes(value_base + 10, local_len)?,
+            total: (len & !OVERFLOW_FLAG) as usize,
+            first: read_u32(data, value_base + 6)?,
+        })
+    } else {
+        Ok(CellValue::Inline(bytes(value_base + 4, len as usize)?))
+    }
+}
+
 /// Read the value payload of a leaf cell, following overflow chains.
 pub(crate) fn read_cell_value(
     pager: &mut Pager,
@@ -179,59 +235,54 @@ pub(crate) fn read_cell_value(
         let page = pager.page(page_no)?;
         let data = page.data();
         let page_type = PageHeader::parse(data)?.page_type;
-        let value_base = match (kind, page_type) {
-            (TreeKind::Table, PageType::TableLeaf) => ptr + TABLE_KEY_LEN,
-            (TreeKind::Index, PageType::IndexLeaf) => {
-                let key_len = read_u16(data, ptr)? as usize;
-                ptr + 2 + key_len
-            }
-            _ => {
-                return Err(Error::internal("read_cell_value called on a non-leaf cell"));
-            }
-        };
-        let len = read_u32(data, value_base)?;
-        if len & OVERFLOW_FLAG != 0 {
-            let local_len = read_u16(data, value_base + 4)? as usize;
-            let overflow = read_u32(data, value_base + 6)?;
-            let start = value_base + 10;
-            (
-                data[start..start + local_len].to_vec(),
-                (len & !OVERFLOW_FLAG) as usize,
-                Some(overflow),
-            )
-        } else {
-            let start = value_base + 4;
-            let len = len as usize;
-            (data[start..start + len].to_vec(), len, None)
+        match cell_value(data, kind, page_type, ptr)? {
+            CellValue::Inline(value) => return Ok(value.to_vec()),
+            CellValue::Overflow {
+                local,
+                total,
+                first,
+            } => (local.to_vec(), total, first),
         }
     };
-    match overflow {
-        None => Ok(local),
-        Some(first) => {
-            let mut out = local;
-            let mut page_no = first;
-            while out.len() < total {
-                if page_no == 0 {
-                    return Err(Error::corrupt("overflow chain ended early"));
-                }
-                let page = pager.page(page_no)?;
-                let data = page.data();
-                let header = PageHeader::parse(data)?;
-                if header.page_type != PageType::Overflow {
-                    return Err(Error::corrupt(format!(
-                        "overflow chain reached non-overflow page {page_no}"
-                    )));
-                }
-                let next = read_u32(data, PAGE_HEADER_SIZE)?;
-                let capacity = data.len() - OVERFLOW_OVERHEAD;
-                let remaining = total - out.len();
-                let take = remaining.min(capacity);
-                out.extend_from_slice(&data[OVERFLOW_OVERHEAD..OVERFLOW_OVERHEAD + take]);
-                page_no = next;
-            }
-            Ok(out)
+    read_overflow(pager, local, total, overflow)
+}
+
+/// Complete a value from its leaf-resident prefix `local` by following the
+/// overflow chain from `first` until `total` bytes are gathered.
+pub(crate) fn read_overflow(
+    pager: &mut Pager,
+    local: Vec<u8>,
+    total: usize,
+    first: PageNo,
+) -> Result<Vec<u8>> {
+    let mut out = local;
+    // Size the buffer once, but never past what the file's pages could
+    // hold: the length comes from disk and may be corrupt.
+    let file_bytes = usize::try_from(pager.header().page_count)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(pager.page_size());
+    out.reserve_exact(total.min(file_bytes).saturating_sub(out.len()));
+    let mut page_no = first;
+    while out.len() < total {
+        if page_no == 0 {
+            return Err(Error::corrupt("overflow chain ended early"));
         }
+        let page = pager.page(page_no)?;
+        let data = page.data();
+        let header = PageHeader::parse(data)?;
+        if header.page_type != PageType::Overflow {
+            return Err(Error::corrupt(format!(
+                "overflow chain reached non-overflow page {page_no}"
+            )));
+        }
+        let next = read_u32(data, PAGE_HEADER_SIZE)?;
+        let capacity = data.len() - OVERFLOW_OVERHEAD;
+        let remaining = total - out.len();
+        let take = remaining.min(capacity);
+        out.extend_from_slice(&data[OVERFLOW_OVERHEAD..OVERFLOW_OVERHEAD + take]);
+        page_no = next;
     }
+    Ok(out)
 }
 
 /// Build a leaf cell for `key`/`value`, writing an overflow chain if needed.
@@ -413,6 +464,19 @@ pub(crate) fn insert_cell_bytes(
     if try_place_cell(pager, page_no, insert_idx, cell)? {
         return Ok(true);
     }
+    // Compacting only helps when the freed fragments make up the shortfall;
+    // a page that is simply full would be copied for nothing before a split.
+    let reclaimable = {
+        let page_size = pager.page_size();
+        let page = pager.page(page_no)?;
+        let header = PageHeader::parse(page.data())?;
+        let gap = content_start_offset(header.content_start, page_size)
+            .saturating_sub(PAGE_HEADER_SIZE + 2 * header.cell_count as usize);
+        gap + header.fragmented_free as usize
+    };
+    if reclaimable < cell.len() + 2 {
+        return Ok(false);
+    }
     defragment(pager, page_no, kind)?;
     try_place_cell(pager, page_no, insert_idx, cell)
 }
@@ -444,6 +508,31 @@ fn try_place_cell(
     header.cell_count += 1;
     header.content_start = content_start_stored(new_start);
     header.write_to(data);
+    Ok(true)
+}
+
+/// Overwrite the cell at pointer position `idx` with `cell` in place when
+/// both are the same size, freeing the old cell's overflow chain.
+///
+/// Returns `false`, changing nothing, when the sizes differ.
+pub(crate) fn overwrite_cell_at(
+    pager: &mut Pager,
+    page_no: PageNo,
+    kind: TreeKind,
+    idx: usize,
+    cell: &[u8],
+) -> Result<bool> {
+    let ptr = {
+        let page = pager.page(page_no)?;
+        let data = page.data();
+        let ptr = cell_pointer(data, idx)?;
+        if cell_size(data, kind, ptr)? != cell.len() {
+            return Ok(false);
+        }
+        ptr
+    };
+    free_cell_overflow(pager, page_no, kind, ptr)?;
+    pager.page_mut(page_no)?[ptr..ptr + cell.len()].copy_from_slice(cell);
     Ok(true)
 }
 
@@ -630,5 +719,61 @@ mod tests {
         let big_key = vec![0u8; 5000];
         let err = build_leaf_cell(&mut pager, TreeKind::Index, &big_key, b"").expect_err("too big");
         assert_eq!(err.code(), crate::error::ErrorCode::Range);
+    }
+
+    #[test]
+    fn full_page_is_left_alone_but_fragmented_space_is_reused() {
+        let mut pager = test_pager();
+        pager.begin_write().expect("begin");
+        let page = pager.alloc_page().expect("alloc");
+        rebuild_page(&mut pager, page, PageType::TableLeaf, 0, &[]).expect("rebuild");
+        let cell_for = |pager: &mut Pager, id: u64| {
+            build_leaf_cell(pager, TreeKind::Table, &id.to_be_bytes(), &[1u8; 100]).expect("cell")
+        };
+        let mut count = 0;
+        loop {
+            let cell = cell_for(&mut pager, count as u64);
+            if !insert_cell_bytes(&mut pager, page, TreeKind::Table, count, &cell).expect("insert")
+            {
+                break;
+            }
+            count += 1;
+        }
+        // A page that is simply full is not rewritten by a failed insert.
+        let before = pager.page(page).expect("page").data().to_vec();
+        let cell = cell_for(&mut pager, 9999);
+        assert!(!insert_cell_bytes(&mut pager, page, TreeKind::Table, count, &cell).expect("full"));
+        assert_eq!(pager.page(page).expect("page").data(), &before[..]);
+        // A removed cell's space only becomes usable through compaction.
+        remove_cell_at(&mut pager, page, TreeKind::Table, 3).expect("remove");
+        let cell = cell_for(&mut pager, 3);
+        assert!(insert_cell_bytes(&mut pager, page, TreeKind::Table, 3, &cell).expect("reuse"));
+        let cells = read_all_cells(&mut pager, page, TreeKind::Table).expect("cells");
+        assert_eq!(cells.len(), count);
+        for (id, cell) in cells.iter().enumerate() {
+            let key = raw_cell_key(cell, TreeKind::Table, PageType::TableLeaf).expect("key");
+            assert_eq!(key, (id as u64).to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn overflow_length_past_its_chain_is_corrupt() {
+        let mut pager = test_pager();
+        pager.begin_write().expect("begin");
+        let page = pager.alloc_page().expect("alloc");
+        rebuild_page(&mut pager, page, PageType::TableLeaf, 0, &[]).expect("rebuild");
+        let key = 7u64.to_be_bytes();
+        let mut cell =
+            build_leaf_cell(&mut pager, TreeKind::Table, &key, &[3u8; 10_000]).expect("cell");
+        // Claim the largest length the format can store (2 GiB) over a
+        // chain that holds 10 KB: the read must fail, not allocate it.
+        cell[8..12].copy_from_slice(&(u32::MAX).to_le_bytes());
+        assert!(insert_cell_bytes(&mut pager, page, TreeKind::Table, 0, &cell).expect("insert"));
+        let ptr = {
+            let page_ref = pager.page(page).expect("page");
+            cell_pointer(page_ref.data(), 0).expect("ptr")
+        };
+        let err = read_cell_value(&mut pager, page, TreeKind::Table, ptr).expect_err("corrupt");
+        assert_eq!(err.code(), crate::error::ErrorCode::Corrupt, "{err}");
     }
 }

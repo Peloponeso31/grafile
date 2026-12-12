@@ -1012,6 +1012,61 @@ pub fn decode_value(input: &[u8], pos: &mut usize) -> Result<Value> {
     }
 }
 
+/// Advance `pos` past one encoded value without building it (no
+/// allocation), checking only that the bytes it spans are present.
+fn skip_value(input: &[u8], pos: &mut usize) -> Result<()> {
+    let byte = *input
+        .get(*pos)
+        .ok_or_else(|| Error::corrupt("value tag runs past end of record"))?;
+    *pos += 1;
+    let varints = match byte {
+        tag::NULL | tag::FALSE | tag::TRUE => 0,
+        tag::INT | tag::DATE | tag::LOCAL_TIME => 1,
+        tag::TIME | tag::LOCAL_DATETIME => 2,
+        tag::DURATION => 4,
+        tag::FLOAT => {
+            take(input, pos, 8)?;
+            0
+        }
+        // SRID, then x, y and z.
+        tag::POINT => {
+            take(input, pos, 4 + 3 * 8)?;
+            0
+        }
+        tag::DECIMAL => {
+            decode_varint_u128(input, pos)?;
+            take(input, pos, 1)?;
+            0
+        }
+        tag::TEXT | tag::BYTES => {
+            let len = decode_varint(input, pos)? as usize;
+            take(input, pos, len)?;
+            0
+        }
+        tag::DATETIME => {
+            for _ in 0..3 {
+                decode_varint(input, pos)?;
+            }
+            // The zone name's length plus one, zero for an offset only.
+            let zone_len = decode_varint(input, pos)? as usize;
+            take(input, pos, zone_len.saturating_sub(1))?;
+            0
+        }
+        tag::LIST => {
+            let count = decode_varint(input, pos)?;
+            for _ in 0..count {
+                skip_value(input, pos)?;
+            }
+            0
+        }
+        other => return Err(Error::corrupt(format!("unknown value tag {other}"))),
+    };
+    for _ in 0..varints {
+        decode_varint(input, pos)?;
+    }
+    Ok(())
+}
+
 fn take<'a>(input: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]> {
     let end = pos
         .checked_add(len)
@@ -1053,12 +1108,7 @@ impl NodeRecord {
         let mut labels = Vec::with_capacity(label_count);
         let mut prev = 0u32;
         for _ in 0..label_count {
-            let delta = decode_varint(bytes, &mut pos)?;
-            let delta =
-                u32::try_from(delta).map_err(|_| Error::corrupt("label delta out of range"))?;
-            let label = prev
-                .checked_add(delta)
-                .ok_or_else(|| Error::corrupt("label id overflow"))?;
+            let label = decode_id_delta(bytes, &mut pos, prev, "label")?;
             labels.push(label);
             prev = label;
         }
@@ -1067,6 +1117,60 @@ impl NodeRecord {
             return Err(Error::corrupt("trailing bytes after node record"));
         }
         Ok(Self { labels, props })
+    }
+
+    /// Read one property straight from an encoded node record, decoding
+    /// only that value: cheaper than [`Self::decode`] when a query reads a
+    /// few properties of many nodes.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - An encoded node record
+    /// * `key_id` - The property key to read
+    ///
+    /// # Returns
+    ///
+    /// The value, or `None` when the node has no such property
+    ///
+    /// # Errors
+    ///
+    /// Returns a corruption error when the record is malformed up to and
+    /// including the property.
+    pub fn property_in(bytes: &[u8], key_id: u32) -> Result<Option<Value>> {
+        let mut pos = 0usize;
+        let label_count = decode_varint(bytes, &mut pos)?;
+        for _ in 0..label_count {
+            decode_varint(bytes, &mut pos)?;
+        }
+        find_encoded_property(bytes, &mut pos, key_id)
+    }
+
+    /// Whether an encoded node record carries `label_id`, reading only the
+    /// labels up to it.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - An encoded node record
+    /// * `label_id` - The label to look for
+    ///
+    /// # Returns
+    ///
+    /// Whether the node has the label
+    ///
+    /// # Errors
+    ///
+    /// Returns a corruption error when the label list is malformed.
+    pub fn has_label_in(bytes: &[u8], label_id: u32) -> Result<bool> {
+        let mut pos = 0usize;
+        let label_count = decode_varint(bytes, &mut pos)?;
+        let mut label = 0u32;
+        for _ in 0..label_count {
+            label = decode_id_delta(bytes, &mut pos, label, "label")?;
+            if label >= label_id {
+                return Ok(label == label_id);
+            }
+        }
+        Ok(false)
     }
 
     /// Property lookup by key id.
@@ -1140,6 +1244,31 @@ impl EdgeRecord {
         })
     }
 
+    /// Read one property straight from an encoded edge record, decoding
+    /// only that value (see [`NodeRecord::property_in`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - An encoded edge record
+    /// * `key_id` - The property key to read
+    ///
+    /// # Returns
+    ///
+    /// The value, or `None` when the relationship has no such property
+    ///
+    /// # Errors
+    ///
+    /// Returns a corruption error when the record is malformed up to and
+    /// including the property.
+    pub fn property_in(bytes: &[u8], key_id: u32) -> Result<Option<Value>> {
+        let mut pos = 0usize;
+        // Type, source and destination.
+        for _ in 0..3 {
+            decode_varint(bytes, &mut pos)?;
+        }
+        find_encoded_property(bytes, &mut pos, key_id)
+    }
+
     /// Property lookup by key id.
     pub fn get(&self, key_id: u32) -> Option<&Value> {
         self.props
@@ -1178,16 +1307,39 @@ fn encode_props(out: &mut Vec<u8>, props: &[(u32, Value)]) {
     }
 }
 
+/// The next id of an ascending, delta-encoded id list (labels or property
+/// keys) after `prev`.
+fn decode_id_delta(bytes: &[u8], pos: &mut usize, prev: u32, field: &str) -> Result<u32> {
+    let delta = decode_varint(bytes, pos)?;
+    let delta =
+        u32::try_from(delta).map_err(|_| Error::corrupt(format!("{field} delta out of range")))?;
+    prev.checked_add(delta)
+        .ok_or_else(|| Error::corrupt(format!("{field} id overflow")))
+}
+
+/// The value under `key_id` in the encoded property list at `pos`. Keys are
+/// stored in ascending order, so the scan stops at the first larger key and
+/// skips the values before it without building them.
+fn find_encoded_property(bytes: &[u8], pos: &mut usize, key_id: u32) -> Result<Option<Value>> {
+    let count = decode_varint(bytes, pos)?;
+    let mut key = 0u32;
+    for _ in 0..count {
+        key = decode_id_delta(bytes, pos, key, "key")?;
+        match key.cmp(&key_id) {
+            std::cmp::Ordering::Less => skip_value(bytes, pos)?,
+            std::cmp::Ordering::Equal => return decode_value(bytes, pos).map(Some),
+            std::cmp::Ordering::Greater => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
 fn decode_props(bytes: &[u8], pos: &mut usize) -> Result<Vec<(u32, Value)>> {
     let count = decode_varint(bytes, pos)? as usize;
     let mut props = Vec::with_capacity(count);
     let mut prev = 0u32;
     for _ in 0..count {
-        let delta = decode_varint(bytes, pos)?;
-        let delta = u32::try_from(delta).map_err(|_| Error::corrupt("key delta out of range"))?;
-        let key = prev
-            .checked_add(delta)
-            .ok_or_else(|| Error::corrupt("key id overflow"))?;
+        let key = decode_id_delta(bytes, pos, prev, "key")?;
         let value = decode_value(bytes, pos)?;
         props.push((key, value));
         prev = key;

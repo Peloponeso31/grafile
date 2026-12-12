@@ -364,3 +364,81 @@ fn set_copies_entity_properties_with_either_operator() {
         .expect_err("not a map");
     assert_eq!(err.code(), grafile::ErrorCode::Type);
 }
+
+/// One property per stored value type, including lists, zoned
+/// datetimes and 3D points, so single-property reads must step over every
+/// encoding to reach later keys.
+const EVERY_TYPE: [(&str, &str); 16] = [
+    ("t", "true"),
+    ("f", "false"),
+    ("i", "-9223372036854775807"),
+    ("x", "-0.25"),
+    ("m", "-12.50m"),
+    ("s", "'grüße'"),
+    ("l", "['a', '', 'grüße']"),
+    (
+        "lz",
+        "[datetime('2020-01-01T00:00[Asia/Tokyo]'), datetime('2020-06-01T00:00Z')]",
+    ),
+    ("d", "date('2020-02-29')"),
+    ("lt", "localtime('12:34:56.789')"),
+    ("tm", "time('12:00:00.5+02:00')"),
+    ("ldt", "localdatetime('1999-12-31T23:59:59.999999999')"),
+    ("dt", "datetime('2021-03-28T03:30[Europe/Berlin]')"),
+    ("du", "duration('P1Y2M3DT4H5M6.7S')"),
+    ("p2", "point({x: 1.5, y: -2})"),
+    ("p3", "point({longitude: 10, latitude: 20, height: 30})"),
+];
+
+#[test]
+fn single_property_reads_match_whole_record_reads() {
+    let mut conn = connection();
+    // Key ids follow first use: `Keys` holds every key with a gap key
+    // before each, so `Sparse` (no gap keys) leaves holes between ids.
+    let all: Vec<String> = EVERY_TYPE
+        .iter()
+        .flat_map(|(key, value)| [format!("g_{key}: 0"), format!("{key}: {value}")])
+        .collect();
+    let some: Vec<String> = EVERY_TYPE
+        .iter()
+        .map(|(key, value)| format!("{key}: {value}"))
+        .collect();
+    conn.execute(&format!("CREATE (:Keys {{{}}})", all.join(", ")))
+        .expect("keys");
+    conn.execute(&format!(
+        "CREATE (a:A:C:E {{{0}}})-[:R {{{0}}}]->(b:B:D)",
+        some.join(", ")
+    ))
+    .expect("sparse");
+    for (key, _) in EVERY_TYPE {
+        for (pattern, var) in [("(n:A)", "n"), ("()-[n:R]->()", "n")] {
+            let rows = query(
+                &mut conn,
+                &format!(
+                    "MATCH {pattern} RETURN {var}.{key}, properties({var}).{key}, \
+                     {var}.g_{key}, {var}.zz_{key}, {var}['{key}']"
+                ),
+            );
+            let [row] = &rows[..] else {
+                panic!("one row expected, got {rows:?}");
+            };
+            assert_eq!(row[0], row[1], "{pattern} key {key}");
+            assert_ne!(row[0], "null", "{pattern} key {key}");
+            assert_eq!(row[2], "null", "{pattern} gap key g_{key}");
+            assert_eq!(row[3], "null", "{pattern} unknown key zz_{key}");
+            assert_eq!(row[0], row[4], "{pattern} dynamic key {key}");
+        }
+    }
+    let rows = query(
+        &mut conn,
+        "MATCH (n) WHERE NOT n:Keys \
+         RETURN n:A, n:B, n:C, n:D, n:E, n:Keys, n:Missing ORDER BY n:A DESC",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec!["true", "false", "true", "false", "true", "false", "false"],
+            vec!["false", "true", "false", "true", "false", "false", "false"],
+        ]
+    );
+}

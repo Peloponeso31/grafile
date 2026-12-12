@@ -38,6 +38,53 @@ CI compiles every benchmark and runs each once (`cargo bench -- --test`) so a
 benchmark that stops compiling or panics fails the build; CI does not gate on
 timings.
 
+## Results (2026-12-11, read and write path pass)
+
+"Before" is `234bd15`, measured in the same session on the same machine.
+The tables further down keep the Phase 8 numbers.
+
+| Benchmark | Before | After |
+|---|---:|---:|
+| point lookup, 50 000 nodes | 3.85 µs | 3.30 µs |
+| one hop, 50 000 nodes | 5.64 µs | 5.16 µs |
+| two hops, 10 000 nodes | 7.35 µs | 7.01 µs |
+| equality lookup, 50 000 nodes, no index | 15.4 ms | 5.67 ms |
+| top 10 by `seed`, 50 000 nodes | 31.7 ms | 11.9 ms |
+| indexed update + autocommit, 10 000 nodes | 23.4 µs | 12.4 µs |
+| nodes, in-memory, 10 000 | 2.90 ms | 2.00 ms |
+| nodes + unique index, in-memory, 10 000 | 10.1 ms | 6.93 ms |
+| chain edges, in-memory, 10 000 | 6.44 ms | 4.27 ms |
+| `UNWIND … CREATE`, 10 000 | 7.20 ms | 6.10 ms |
+| nodes, real file, 10 000 | 14.0 ms | 12.9 ms |
+| `SET n.seed = n.seed`, 10 000 | 11.0 ms | 5.76 ms |
+| `DETACH DELETE` all, 10 000 | 8.00 ms | 6.71 ms |
+| `CREATE FULLTEXT INDEX`, 50 000 texts | 38.5 ms | 26.3 ms |
+| B+tree insert 10 000 keys | 1.78 ms | 1.06 ms |
+| B+tree point lookup (warm / 8-page cache) | 208 / 695 ns | 136 / 564 ns |
+| B+tree full scan 10 000 keys | 254 µs | 158 µs |
+| pager commit, header-only transaction | 11.4 µs | 2.07 µs |
+| 30 KB overflow value read / rewrite | 1.02 / 25.7 µs | 0.86 / 15.6 µs |
+
+Where the time went:
+
+- **Property and label reads** decode only the one property or the label
+  list they need from the stored record, stepping over the other values in
+  place, instead of decoding the whole record (label scans, top-k, filters).
+- **Record lookups** remember the last leaf of the node and edge trees and
+  reuse it while nothing has written to the pager since, so nearby ids skip
+  the descent.
+- **Page searches** parse each page header once and compare table keys as
+  integers. Inline values are read in place without copying.
+- **Rewrites** replace a record in one descent, and in place when its size
+  is unchanged. Index maintenance no longer clones index definitions per
+  write.
+- **Appends** past the last key start a new leaf instead of splitting the
+  full one in half (as SQLite does), so append-only trees stay packed. A
+  full page is no longer compacted before every split.
+- **Transactions** normalize the writer-lock path once per connection, not
+  with several system calls per transaction, and draw the journal salt from
+  a seeded generator rather than the OS entropy source.
+
 ## Results (2026-11-01, after Phase 8)
 
 "Before" is the Phase 7 tree (`b49eb50`) measured on the same machine and

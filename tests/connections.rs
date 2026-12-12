@@ -201,3 +201,65 @@ fn batched_transactions_stay_consistent_with_another_writer() {
     drop(conn);
     assert_clean(&path);
 }
+
+#[test]
+fn record_reads_see_values_another_connection_rewrote() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = create(&dir);
+    let mut writer = open(&path);
+    let mut reader = open(&path);
+    writer.execute(INSERT_FOO).expect("insert");
+    // The scan leaves the reader remembering a leaf of the node tree; the
+    // writer then rewrites the same records in place.
+    assert_eq!(
+        scalar(&mut reader, "MATCH (n:Foo) RETURN sum(n.i)"),
+        "4501500"
+    );
+    writer
+        .execute("MATCH (n:Foo) SET n.i = n.i + 1")
+        .expect("update");
+    assert_eq!(
+        scalar(&mut reader, "MATCH (n:Foo) RETURN sum(n.i)"),
+        "4504500"
+    );
+    assert_eq!(
+        scalar(&mut reader, "MATCH (n:Foo {i: 3001}) RETURN count(n)"),
+        "1"
+    );
+    writer
+        .execute("MATCH (n:Foo) WHERE n.i % 2 = 0 DETACH DELETE n")
+        .expect("delete");
+    assert_eq!(scalar(&mut reader, "MATCH (n:Foo) RETURN count(n)"), "1500");
+    assert_eq!(
+        scalar(&mut reader, "MATCH (n:Foo) RETURN sum(n.i)"),
+        "2253000"
+    );
+    assert_clean(&path);
+}
+
+#[test]
+fn writers_exclude_each_other_under_different_path_spellings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = create(&dir);
+    let respelled = dir.path().join(".").join("shared.db");
+    let mut first = open(&path);
+    let mut second = Connection::open_with_busy_timeout(
+        Arc::new(StdVfs),
+        &respelled,
+        OpenMode::ReadWrite,
+        Duration::ZERO,
+    )
+    .expect("open");
+    first.begin().expect("begin");
+    first.execute("CREATE (:First)").expect("write");
+    let err = second
+        .execute("CREATE (:Second)")
+        .expect_err("writer slot is held");
+    assert_eq!(err.code(), ErrorCode::Busy, "{err}");
+    first.commit().expect("commit");
+    second
+        .execute("CREATE (:Second)")
+        .expect("write after commit");
+    assert_eq!(scalar(&mut first, "MATCH (n) RETURN count(n)"), "3");
+    assert_clean(&path);
+}
