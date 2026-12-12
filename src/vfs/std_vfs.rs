@@ -49,6 +49,22 @@ impl Vfs for StdVfs {
         Ok(path.exists())
     }
 
+    /// The absolute path with symlinks resolved, so a database reached
+    /// through a link keeps its journal beside the real file, where every
+    /// connection looks for it. A file not created yet resolves through its
+    /// directory.
+    fn full_path(&self, path: &Path) -> Result<PathBuf> {
+        let absolute = std::path::absolute(path)?;
+        if let Ok(resolved) = dunce::canonicalize(&absolute) {
+            return Ok(resolved);
+        }
+        let resolved_dir = absolute
+            .parent()
+            .zip(absolute.file_name())
+            .and_then(|(dir, name)| Some(dunce::canonicalize(dir).ok()?.join(name)));
+        Ok(resolved_dir.unwrap_or(absolute))
+    }
+
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
         std::fs::rename(from, to)?;
         // A rename is durable only once its directory entry is synced. Unix

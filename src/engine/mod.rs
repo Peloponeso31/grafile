@@ -2726,8 +2726,6 @@ fn validate_property_value(value: &Value) -> Result<()> {
     }
 }
 
-/// Index key columns for a node: the encoded values of every key column in
-/// order. `None` when a keyed property is missing (the node has no entry).
 /// One entity's entry in one property index, prepared while the schema is
 /// borrowed so that writing it needs no copy of the index definition.
 struct IndexEntry {
@@ -2781,6 +2779,8 @@ fn edge_index_entry(
     })
 }
 
+/// Index key columns for a node: the encoded values of every key column in
+/// order. `None` when a keyed property is missing (the node has no entry).
 fn node_index_prefix(record: &NodeRecord, def: &NodeIndexDef) -> Option<Vec<u8>> {
     let mut prefix = Vec::with_capacity(16 * def.key_ids.len());
     for key_id in &def.key_ids {

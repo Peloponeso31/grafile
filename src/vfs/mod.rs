@@ -107,6 +107,28 @@ pub trait Vfs: Send + Sync {
     /// Rename `from` to `to`, replacing `to` if it exists.
     fn rename(&self, from: &Path, to: &Path) -> Result<()>;
 
+    /// A form of `path` that names the same file for as long as a database
+    /// stays open, resolved once when it opens (SQLite's `xFullPathname`).
+    /// The pager reaches its rollback journal through it in every write
+    /// transaction: a relative path would put the journal wherever the
+    /// process's working directory is by then, where crash recovery could
+    /// not find it. Paths are returned unchanged by default.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - A database path as the caller gave it
+    ///
+    /// # Returns
+    ///
+    /// The path the pager keeps for the database and its journal
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the path cannot be resolved.
+    fn full_path(&self, path: &Path) -> Result<PathBuf> {
+        Ok(path.to_path_buf())
+    }
+
     /// Identifier of the file namespace this VFS resolves paths in.
     ///
     /// Two handles can only refer to the same file when they share both the

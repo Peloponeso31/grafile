@@ -162,6 +162,7 @@ mod tests {
     use super::*;
     use crate::error::ErrorCode;
     use crate::pager::MAX_PAGE_SIZE;
+    use crate::record::Value;
     use crate::vfs::{File, LockLevel, MemVfs, Vfs};
 
     const PAGE_SIZE: u32 = 4096;
@@ -236,6 +237,56 @@ mod tests {
         let mut reopened = Database::open(vfs, dst, OpenMode::ReadOnly).expect("reopen");
         assert_eq!(items(&mut reopened), 501);
         assert!(reopened.check_integrity().expect("check").is_clean());
+    }
+
+    /// A database of 400 nodes whose `v` is `value`. Built the same way
+    /// twice, two of them share their page layout, roots and counters.
+    fn database_with_values(vfs: &Arc<MemVfs>, path: &Path, value: &str) -> Database {
+        let mut db = Database::create(vfs.clone(), path, PAGE_SIZE).expect("create");
+        db.write(|db| {
+            let key = db.ensure_property_key("v")?;
+            (0..400).try_for_each(|_| {
+                db.create_node(&[], vec![(key, Value::Text(value.into()))])
+                    .map(drop)
+            })
+        })
+        .expect("seed");
+        db
+    }
+
+    /// Every node's `v`, read one property at a time in descending order.
+    fn values(db: &mut Database) -> Vec<Value> {
+        db.begin_read().expect("read");
+        let key = db.property_key_id("v").expect("key");
+        let ids = db.all_node_ids().expect("ids");
+        let values = ids
+            .iter()
+            .rev()
+            .map(|id| db.node_property(*id, key).expect("read").expect("value"))
+            .collect();
+        db.end_read().expect("end read");
+        values
+    }
+
+    #[test]
+    fn backup_over_a_reader_with_the_same_layout_replaces_what_it_reads() {
+        let vfs = Arc::new(MemVfs::new());
+        let (src, dst) = (Path::new("same-src.db"), Path::new("same-dst.db"));
+        let mut source = database_with_values(&vfs, src, "new");
+        let mut reader = database_with_values(&vfs, dst, "old");
+        let old = Value::Text("old".into());
+        assert!(values(&mut reader).iter().all(|value| *value == old));
+
+        source.backup(dst).expect("backup");
+
+        let new = Value::Text("new".into());
+        let read = values(&mut reader);
+        assert_eq!(read.len(), 400);
+        assert!(
+            read.iter().all(|value| *value == new),
+            "stale reads after backup"
+        );
+        assert!(reader.check_integrity().expect("check").is_clean());
     }
 
     #[test]

@@ -442,3 +442,77 @@ fn single_property_reads_match_whole_record_reads() {
         ]
     );
 }
+
+/// About 200 characters: enough that rewriting every record splits leaves.
+const PAD: &str = "reduce(s = '', x IN range(1, 20) | s + 'abcdefghij')";
+/// About 3 000 characters: more than a 4 KiB page stores inline.
+const BIG: &str = "reduce(s = '', x IN range(1, 300) | s + 'abcdefghij')";
+
+#[test]
+fn scans_that_rewrite_their_own_records_visit_each_row_once() {
+    let mut conn = connection();
+    conn.execute("UNWIND range(1, 1500) AS i CREATE (:N {i: i})-[:R {i: i}]->(:M {i: i})")
+        .expect("seed");
+    let visits = |conn: &mut support::Checked, pattern: &str, var: &str| {
+        query(
+            conn,
+            &format!("MATCH {pattern} RETURN count({var}), min({var}.v), max({var}.v)"),
+        )
+    };
+    for (write, expected) in [
+        // Growing every record splits the leaves the scan walks.
+        (
+            format!("MATCH (n) SET n.v = coalesce(n.v, 0) + 1, n.pad = {PAD}"),
+            1,
+        ),
+        // Same-size rewrites happen in place.
+        ("MATCH (n) SET n.v = n.v + 1".to_owned(), 2),
+        // Shrinking leaves fragmented space behind.
+        ("MATCH (n) SET n.v = n.v + 1 REMOVE n.pad".to_owned(), 3),
+        // Values too large for the page move to overflow chains and back.
+        (format!("MATCH (n) SET n.v = n.v + 1, n.big = {BIG}"), 4),
+        ("MATCH (n) SET n.v = n.v + 1 REMOVE n.big".to_owned(), 5),
+    ] {
+        conn.execute(&write).expect(&write);
+        let expected = expected.to_string();
+        assert_eq!(
+            visits(&mut conn, "(n)", "n"),
+            [["3000", expected.as_str(), expected.as_str()]],
+            "{write}"
+        );
+    }
+    for (write, expected) in [
+        (
+            format!("MATCH ()-[r]->() SET r.v = coalesce(r.v, 0) + 1, r.pad = {PAD}"),
+            1,
+        ),
+        (
+            format!("MATCH ()-[r]->() SET r.v = r.v + 1, r.big = {BIG}"),
+            2,
+        ),
+        (
+            "MATCH ()-[r]->() SET r.v = r.v + 1 REMOVE r.big, r.pad".to_owned(),
+            3,
+        ),
+    ] {
+        conn.execute(&write).expect(&write);
+        let expected = expected.to_string();
+        assert_eq!(
+            visits(&mut conn, "()-[r]->()", "r"),
+            [["1500", expected.as_str(), expected.as_str()]],
+            "{write}"
+        );
+    }
+    // Deleting while scanning removes exactly the matching rows.
+    conn.execute("MATCH (n:N) WHERE n.i % 3 = 0 DETACH DELETE n")
+        .expect("delete");
+    assert_eq!(query(&mut conn, "MATCH (n:N) RETURN count(n)"), [["1000"]]);
+    assert_eq!(
+        query(&mut conn, "MATCH (n:N) WHERE n.i % 3 = 0 RETURN count(n)"),
+        [["0"]]
+    );
+    assert_eq!(
+        query(&mut conn, "MATCH ()-[r]->() RETURN count(r)"),
+        [["1000"]]
+    );
+}

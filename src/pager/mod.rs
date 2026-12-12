@@ -174,6 +174,7 @@ pub struct Pager {
 impl Pager {
     /// Create a new database file with the given page size.
     pub fn create(vfs: Arc<dyn Vfs>, path: &Path, page_size: u32) -> Result<Self> {
+        let path = &vfs.full_path(path)?;
         let header = DatabaseHeader::new(page_size)?;
         if vfs.exists(path)? {
             return Err(Error::new(
@@ -241,6 +242,7 @@ impl Pager {
         mode: OpenMode,
         busy_timeout: Duration,
     ) -> Result<Self> {
+        let path = &vfs.full_path(path)?;
         let file = vfs.open(path, mode)?;
         let jpath = journal_path(path);
         // Hold the shared lock while reading page 1 so a concurrent writer
@@ -1131,7 +1133,10 @@ impl Pager {
     /// the total disagrees with the header's `freelist_count`.
     pub fn freelist_pages(&mut self) -> Result<Vec<PageNo>> {
         let capacity = (self.page_size - FREELIST_ENTRIES_OFFSET) / 4;
-        let mut pages = Vec::with_capacity(self.header.freelist_count as usize);
+        // The header's count may be corrupt; the file bounds the real one.
+        let mut pages = Vec::with_capacity(
+            u64::from(self.header.freelist_count).min(self.header.page_count) as usize,
+        );
         let mut seen = HashSet::new();
         let mut trunk = self.header.freelist_trunk;
         while trunk != INVALID_PAGE {
@@ -2215,5 +2220,16 @@ mod tests {
         drop(probe);
         writer.begin_write().expect("free after the copy");
         writer.rollback().expect("rollback");
+    }
+
+    #[test]
+    fn corrupt_freelist_count_is_an_error_not_a_huge_allocation() {
+        let vfs = Arc::new(MemVfs::new());
+        let mut pager = create_pager(vfs, Path::new("freelist-count.db"));
+        pager.begin_write().expect("begin");
+        pager.update_header(|header| header.freelist_count = u32::MAX);
+        let err = pager.freelist_pages().expect_err("count disagrees");
+        assert_eq!(err.code(), ErrorCode::Corrupt, "{err}");
+        pager.rollback().expect("rollback");
     }
 }

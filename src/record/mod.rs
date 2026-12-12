@@ -893,6 +893,46 @@ pub fn encode_value(out: &mut Vec<u8>, value: &Value) {
 
 /// Decode a value from a record buffer, advancing `pos`.
 pub fn decode_value(input: &[u8], pos: &mut usize) -> Result<Value> {
+    decode_nested(input, pos, 0)
+}
+
+/// The error for lists nested deeper than any value can be: the bytes are
+/// corrupt, and following them would recurse past the thread's stack.
+fn too_deep() -> Error {
+    Error::corrupt(format!(
+        "lists nested more than {MAX_VALUE_DEPTH} levels deep in a record"
+    ))
+}
+
+/// [`decode_value`] inside `depth` enclosing lists. Only this function and
+/// [`decode_list`] recurse, so each level of nesting costs two small stack
+/// frames rather than one frame of the scalar decoder.
+fn decode_nested(input: &[u8], pos: &mut usize, depth: usize) -> Result<Value> {
+    if input.get(*pos) == Some(&tag::LIST) {
+        *pos += 1;
+        return decode_list(input, pos, depth);
+    }
+    decode_scalar(input, pos)
+}
+
+/// The elements of a list whose tag was just read, inside `depth` lists.
+fn decode_list(input: &[u8], pos: &mut usize, depth: usize) -> Result<Value> {
+    if depth >= MAX_VALUE_DEPTH {
+        return Err(too_deep());
+    }
+    let count = decode_varint(input, pos)? as usize;
+    // Every element takes at least one byte: a corrupt count must not
+    // reserve more than the record could hold.
+    let mut values = Vec::with_capacity(count.min(input.len().saturating_sub(*pos)));
+    for _ in 0..count {
+        values.push(decode_nested(input, pos, depth + 1)?);
+    }
+    Ok(Value::List(Arc::from(values)))
+}
+
+/// A value other than a list.
+#[inline(never)]
+fn decode_scalar(input: &[u8], pos: &mut usize) -> Result<Value> {
     let byte = *input
         .get(*pos)
         .ok_or_else(|| Error::corrupt("value tag runs past end of record"))?;
@@ -929,14 +969,6 @@ pub fn decode_value(input: &[u8], pos: &mut usize) -> Result<Value> {
             let len = decode_varint(input, pos)? as usize;
             let bytes = take(input, pos, len)?;
             Ok(Value::Bytes(Arc::from(bytes)))
-        }
-        tag::LIST => {
-            let count = decode_varint(input, pos)? as usize;
-            let mut values = Vec::with_capacity(count);
-            for _ in 0..count {
-                values.push(decode_value(input, pos)?);
-            }
-            Ok(Value::List(Arc::from(values)))
         }
         tag::DATE => {
             let days = zigzag_decode(decode_varint(input, pos)?);
@@ -1015,6 +1047,11 @@ pub fn decode_value(input: &[u8], pos: &mut usize) -> Result<Value> {
 /// Advance `pos` past one encoded value without building it (no
 /// allocation), checking only that the bytes it spans are present.
 fn skip_value(input: &[u8], pos: &mut usize) -> Result<()> {
+    skip_nested(input, pos, 0)
+}
+
+/// [`skip_value`] inside `depth` enclosing lists.
+fn skip_nested(input: &[u8], pos: &mut usize, depth: usize) -> Result<()> {
     let byte = *input
         .get(*pos)
         .ok_or_else(|| Error::corrupt("value tag runs past end of record"))?;
@@ -1053,9 +1090,12 @@ fn skip_value(input: &[u8], pos: &mut usize) -> Result<()> {
             0
         }
         tag::LIST => {
+            if depth >= MAX_VALUE_DEPTH {
+                return Err(too_deep());
+            }
             let count = decode_varint(input, pos)?;
             for _ in 0..count {
-                skip_value(input, pos)?;
+                skip_nested(input, pos, depth + 1)?;
             }
             0
         }
@@ -1105,7 +1145,8 @@ impl NodeRecord {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut pos = 0usize;
         let label_count = decode_varint(bytes, &mut pos)? as usize;
-        let mut labels = Vec::with_capacity(label_count);
+        // Each label takes at least a byte; the count itself may be corrupt.
+        let mut labels = Vec::with_capacity(label_count.min(bytes.len() - pos));
         let mut prev = 0u32;
         for _ in 0..label_count {
             let label = decode_id_delta(bytes, &mut pos, prev, "label")?;
@@ -1336,7 +1377,8 @@ fn find_encoded_property(bytes: &[u8], pos: &mut usize, key_id: u32) -> Result<O
 
 fn decode_props(bytes: &[u8], pos: &mut usize) -> Result<Vec<(u32, Value)>> {
     let count = decode_varint(bytes, pos)? as usize;
-    let mut props = Vec::with_capacity(count);
+    // Each property takes at least two bytes; the count may be corrupt.
+    let mut props = Vec::with_capacity(count.min(bytes.len().saturating_sub(*pos) / 2));
     let mut prev = 0u32;
     for _ in 0..count {
         let key = decode_id_delta(bytes, pos, prev, "key")?;
@@ -2270,5 +2312,73 @@ mod tests {
         );
         assert_eq!(last_value_per_key(vec![("a", 1)]), vec![("a", 1)]);
         assert!(last_value_per_key(Vec::<(String, i64)>::new()).is_empty());
+    }
+
+    /// A node record with one property: `levels` lists nested in each
+    /// other around an integer.
+    fn nested_list_record(levels: usize) -> Vec<u8> {
+        let mut bytes = vec![0, 1, 1];
+        for _ in 0..levels {
+            bytes.extend_from_slice(&[tag::LIST, 1]);
+        }
+        bytes.extend_from_slice(&[tag::INT, 0]);
+        bytes
+    }
+
+    #[test]
+    fn deeply_nested_lists_in_a_record_are_corrupt_not_a_stack_overflow() {
+        // Two bytes a level: a corrupt or crafted record of a few hundred
+        // kilobytes would otherwise recurse past any thread stack.
+        let bytes = nested_list_record(200_000);
+        for result in [
+            NodeRecord::decode(&bytes).map(drop),
+            NodeRecord::property_in(&bytes, 1).map(drop),
+            NodeRecord::property_in(&bytes, 2).map(drop),
+        ] {
+            let err = result.expect_err("too deep");
+            assert_eq!(err.code(), crate::error::ErrorCode::Corrupt, "{err}");
+        }
+        // Skipping the value to reach a later key hits the same bound.
+        let mut skipped = nested_list_record(200_000);
+        skipped[1] = 2;
+        skipped.extend_from_slice(&[1, tag::INT, 0]);
+        let err = NodeRecord::property_in(&skipped, 2).expect_err("too deep");
+        assert_eq!(err.code(), crate::error::ErrorCode::Corrupt, "{err}");
+    }
+
+    #[test]
+    fn lists_as_deep_as_a_query_may_build_still_decode() {
+        let mut value = Value::Int(7);
+        for _ in 1..MAX_VALUE_DEPTH {
+            value = Value::List(Arc::from(vec![value]));
+        }
+        let mut bytes = Vec::new();
+        encode_value(&mut bytes, &value);
+        let mut pos = 0;
+        assert_eq!(decode_value(&bytes, &mut pos).expect("decode"), value);
+        assert_eq!(pos, bytes.len());
+        let mut pos = 0;
+        skip_value(&bytes, &mut pos).expect("skip");
+        assert_eq!(pos, bytes.len());
+        let record = nested_list_record(MAX_VALUE_DEPTH);
+        assert!(NodeRecord::decode(&record).is_ok());
+        assert!(NodeRecord::property_in(&record, 1).expect("read").is_some());
+    }
+
+    #[test]
+    fn corrupt_counts_are_errors_not_huge_allocations() {
+        let mut huge = Vec::new();
+        encode_varint(&mut huge, 1 << 60);
+        // Label count, property count and list length in turn.
+        let labels = [&huge[..], &[0]].concat();
+        let props = [&[0][..], &huge].concat();
+        let list = [&[0, 1, 1, tag::LIST][..], &huge].concat();
+        for bytes in [labels, props, list] {
+            let err = NodeRecord::decode(&bytes).expect_err("corrupt");
+            assert_eq!(err.code(), crate::error::ErrorCode::Corrupt, "{err}");
+        }
+        let edge = [&[1, 1, 1][..], &huge].concat();
+        let err = EdgeRecord::decode(&edge).expect_err("corrupt");
+        assert_eq!(err.code(), crate::error::ErrorCode::Corrupt, "{err}");
     }
 }

@@ -1182,7 +1182,8 @@ fn decode_key_ids(value: &[u8], pos: &mut usize) -> Result<Vec<u32>> {
     if count == 0 {
         return Err(Error::corrupt("index has no key columns"));
     }
-    let mut key_ids = Vec::with_capacity(count);
+    // Each id takes at least a byte; the count itself may be corrupt.
+    let mut key_ids = Vec::with_capacity(count.min(value.len().saturating_sub(*pos)));
     for _ in 0..count {
         key_ids.push(
             u32::try_from(decode_varint(value, pos)?)
@@ -1638,5 +1639,14 @@ mod tests {
         for len in 0..value.len() {
             assert!(decode_fulltext_index(3, &value[..len]).is_err(), "{len}");
         }
+    }
+
+    #[test]
+    fn corrupt_index_key_count_is_an_error_not_a_huge_allocation() {
+        let mut value = Vec::new();
+        encode_varint(&mut value, 1 << 60);
+        value.push(1);
+        let err = decode_key_ids(&value, &mut 0).expect_err("corrupt");
+        assert_eq!(err.code(), crate::error::ErrorCode::Corrupt, "{err}");
     }
 }

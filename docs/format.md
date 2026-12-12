@@ -278,7 +278,10 @@ The header's `freelist_trunk` and `freelist_count` fields describe the list.
 ## Transactions
 
 grafile uses a rollback journal (SQLite "exclusive" style). The journal path is
-`<db>-journal`.
+`<db>-journal`, where `<db>` is the database path resolved once when it opens:
+made absolute, with symlinks followed. A process that changes its working
+directory, or a connection that opened the file through a link, still writes
+the journal beside the real file, where crash recovery looks for it.
 
 Journal header (first page-sized block):
 

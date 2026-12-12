@@ -263,3 +263,76 @@ fn writers_exclude_each_other_under_different_path_spellings() {
     assert_eq!(scalar(&mut first, "MATCH (n) RETURN count(n)"), "3");
     assert_clean(&path);
 }
+
+/// Set for the child process of `journal_stays_beside_a_relatively_opened_database`.
+const CHDIR_CHILD: &str = "GRAFILE_TEST_CHDIR_CHILD";
+
+/// Child entry point: opens `rel.db` relative to its starting directory,
+/// then changes directory before writing. Under a normal `cargo test` run
+/// the variable is unset and this returns at once.
+#[test]
+fn chdir_child() {
+    let Ok(elsewhere) = std::env::var(CHDIR_CHILD) else {
+        return;
+    };
+    let home = std::env::current_dir().expect("cwd");
+    let mut conn = Connection::create(Path::new("rel.db")).expect("create relative");
+    std::env::set_current_dir(&elsewhere).expect("chdir");
+    conn.begin().expect("begin");
+    conn.execute("CREATE (:Moved)").expect("write");
+    assert!(
+        home.join("rel.db-journal").exists(),
+        "the open transaction's journal sits beside the database"
+    );
+    assert!(!Path::new(&elsewhere).join("rel.db-journal").exists());
+    conn.commit().expect("commit");
+    assert!(!home.join("rel.db-journal").exists(), "commit removed it");
+    // A second connection opened by the same relative name now resolves
+    // elsewhere: it is another file, not a second writer on this one.
+    assert!(Connection::open(Path::new("rel.db")).is_err());
+    conn.execute("CREATE (:Moved)").expect("autocommit write");
+}
+
+#[test]
+fn journal_stays_beside_a_relatively_opened_database() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("mkdir");
+    let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "chdir_child", "--test-threads=1", "--nocapture"])
+        .current_dir(dir.path())
+        .env(CHDIR_CHILD, &elsewhere)
+        .status()
+        .expect("spawn child");
+    assert!(status.success(), "child failed: {status}");
+    let path = dir.path().join("rel.db");
+    let mut conn = open(&path);
+    assert_eq!(scalar(&mut conn, "MATCH (n:Moved) RETURN count(n)"), "2");
+    assert_eq!(std::fs::read_dir(&elsewhere).expect("list").count(), 0);
+    assert_clean(&path);
+}
+
+/// A writer that opened the database through a symlink keeps its journal
+/// beside the real file, where a connection opening that file looks for it.
+#[cfg(unix)]
+#[test]
+fn journal_of_a_symlinked_database_sits_beside_the_real_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = create(&dir);
+    let links = dir.path().join("links");
+    std::fs::create_dir(&links).expect("mkdir");
+    let link = links.join("link.db");
+    std::os::unix::fs::symlink(&path, &link).expect("symlink");
+    let mut writer = open(&link);
+    writer.begin().expect("begin");
+    writer.execute("CREATE (:ThroughLink)").expect("write");
+    assert!(dir.path().join("shared.db-journal").exists());
+    assert!(!links.join("link.db-journal").exists());
+    writer.commit().expect("commit");
+    let mut reader = open(&path);
+    assert_eq!(
+        scalar(&mut reader, "MATCH (n:ThroughLink) RETURN count(n)"),
+        "1"
+    );
+    assert_clean(&path);
+}

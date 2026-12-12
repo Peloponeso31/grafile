@@ -620,3 +620,685 @@ fn deep_trees_with_holes_stay_consistent() {
             .count()
     );
 }
+
+/// Text sizes on both sides of what a 4 KiB page stores inline, so records
+/// grow into overflow chains and shrink back out of them.
+const TEXT_SIZES: [usize; 5] = [0, 9, 400, 1800, 7000];
+/// Unique values come from a small range so constraints collide.
+const UNIQUE_VALUES: i64 = 5;
+
+/// A text value: `(size, fill)` picks its length and its repeated letter,
+/// so two texts of one size differ only in content (a same-size rewrite).
+type Text = (usize, u8);
+
+fn text((size, fill): Text) -> Value {
+    let letter = char::from(b'a' + fill % 26);
+    Value::Text(std::iter::repeat_n(letter, size).collect::<String>().into())
+}
+
+/// Property-heavy operations; entities are picked by index as in [`Op`].
+#[derive(Debug, Clone)]
+enum PropOp {
+    CreateNode {
+        labels: Vec<u32>,
+        text: Option<Text>,
+        unique: Option<i64>,
+    },
+    CreateEdge {
+        src: usize,
+        dst: usize,
+        edge_type: u32,
+        text: Option<Text>,
+        key: Option<i64>,
+    },
+    SetText {
+        node: usize,
+        text: Text,
+    },
+    SetEdgeText {
+        edge: usize,
+        text: Text,
+    },
+    RemoveText {
+        node: usize,
+    },
+    SetUnique {
+        node: usize,
+        value: i64,
+    },
+    SetEdgeKey {
+        edge: usize,
+        value: i64,
+    },
+    Label {
+        node: usize,
+        label: u32,
+        add: bool,
+    },
+    DeleteNode {
+        node: usize,
+        detach: bool,
+    },
+    DeleteEdge {
+        edge: usize,
+    },
+}
+
+fn text_strategy() -> impl Strategy<Value = Text> {
+    (proptest::sample::select(&TEXT_SIZES[..]), 0u8..26)
+}
+
+fn create_node_strategy() -> impl Strategy<Value = PropOp> {
+    (
+        proptest::collection::vec(1..=2u32, 0..3),
+        proptest::option::of(text_strategy()),
+        proptest::option::of(0..UNIQUE_VALUES),
+    )
+        .prop_map(|(labels, text, unique)| PropOp::CreateNode {
+            labels,
+            text,
+            unique,
+        })
+}
+
+fn create_edge_strategy() -> impl Strategy<Value = PropOp> {
+    (
+        any::<usize>(),
+        any::<usize>(),
+        1..=2u32,
+        proptest::option::of(text_strategy()),
+        proptest::option::of(0..UNIQUE_VALUES),
+    )
+        .prop_map(|(src, dst, edge_type, text, key)| PropOp::CreateEdge {
+            src,
+            dst,
+            edge_type,
+            text,
+            key,
+        })
+}
+
+/// Enough entities that the node and edge trees span several leaves
+/// before the operations under test start.
+fn prop_seed_strategy() -> impl Strategy<Value = Vec<PropOp>> {
+    proptest::collection::vec(
+        prop_oneof![3 => create_node_strategy(), 2 => create_edge_strategy()],
+        10..40,
+    )
+}
+
+fn prop_op_strategy() -> impl Strategy<Value = PropOp> {
+    let label = 1..=2u32;
+    let unique = 0..UNIQUE_VALUES;
+    prop_oneof![
+        3 => create_node_strategy(),
+        2 => create_edge_strategy(),
+        4 => (any::<usize>(), text_strategy()).prop_map(|(node, text)| PropOp::SetText { node, text }),
+        2 => (any::<usize>(), text_strategy())
+            .prop_map(|(edge, text)| PropOp::SetEdgeText { edge, text }),
+        1 => any::<usize>().prop_map(|node| PropOp::RemoveText { node }),
+        2 => (any::<usize>(), unique.clone())
+            .prop_map(|(node, value)| PropOp::SetUnique { node, value }),
+        1 => (any::<usize>(), unique).prop_map(|(edge, value)| PropOp::SetEdgeKey { edge, value }),
+        2 => (any::<usize>(), label, any::<bool>())
+            .prop_map(|(node, label, add)| PropOp::Label { node, label, add }),
+        1 => (any::<usize>(), any::<bool>())
+            .prop_map(|(node, detach)| PropOp::DeleteNode { node, detach }),
+        1 => any::<usize>().prop_map(|edge| PropOp::DeleteEdge { edge }),
+    ]
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+struct PropNode {
+    labels: BTreeSet<u32>,
+    props: BTreeMap<u32, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PropEdge {
+    edge_type: u32,
+    src: u64,
+    dst: u64,
+    props: BTreeMap<u32, Value>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+struct PropModel {
+    nodes: BTreeMap<u64, PropNode>,
+    edges: BTreeMap<u64, PropEdge>,
+}
+
+/// Property keys and indexes of a property model database. `u` is unique
+/// among `L1` nodes and plainly indexed among `L2` nodes; `k` is unique
+/// among `T1` relationships.
+#[derive(Debug, Clone, Copy)]
+struct PropSchema {
+    text: u32,
+    unique: u32,
+    key: u32,
+    unique_index: u32,
+    plain_index: u32,
+}
+
+/// An operation with its targets resolved against the model.
+#[derive(Debug, Clone)]
+enum Action {
+    CreateNode(Vec<u32>, Vec<(u32, Value)>),
+    CreateEdge(u32, u64, u64, Vec<(u32, Value)>),
+    SetNode(u64, u32, Value),
+    SetEdge(u64, u32, Value),
+    Label(u64, u32, bool),
+    DeleteNode(u64, bool),
+    DeleteEdge(u64),
+}
+
+fn create_prop_db(vfs: Arc<MemVfs>, path: &str) -> (Database, PropSchema) {
+    let mut db = Database::create(vfs, Path::new(path), 4096).expect("create");
+    let schema = db
+        .write(|db| {
+            for label in ["L1", "L2"] {
+                db.ensure_label(label)?;
+            }
+            for edge_type in ["T1", "T2"] {
+                db.ensure_edge_type(edge_type)?;
+            }
+            let schema = PropSchema {
+                text: db.ensure_property_key("t")?,
+                unique: db.ensure_property_key("u")?,
+                key: db.ensure_property_key("k")?,
+                unique_index: db.create_node_index("u", Some("L1"), true)?,
+                plain_index: db.create_node_index("u", Some("L2"), false)?,
+            };
+            db.create_edge_index("k", Some("T1"), true)?;
+            Ok(schema)
+        })
+        .expect("schema");
+    assert_eq!((db.label_id("L1"), db.label_id("L2")), (Some(1), Some(2)));
+    (db, schema)
+}
+
+fn optional_props(pairs: [(u32, Option<Value>); 2]) -> Vec<(u32, Value)> {
+    pairs
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key, value)))
+        .collect()
+}
+
+fn resolve(model: &PropModel, schema: PropSchema, op: &PropOp) -> Option<Action> {
+    Some(match op {
+        PropOp::CreateNode {
+            labels,
+            text: body,
+            unique,
+        } => Action::CreateNode(
+            labels.clone(),
+            optional_props([
+                (schema.text, body.map(text)),
+                (schema.unique, unique.map(Value::Int)),
+            ]),
+        ),
+        PropOp::CreateEdge {
+            src,
+            dst,
+            edge_type,
+            text: body,
+            key,
+        } => Action::CreateEdge(
+            *edge_type,
+            pick(&model.nodes, *src)?,
+            pick(&model.nodes, *dst)?,
+            optional_props([
+                (schema.text, body.map(text)),
+                (schema.key, key.map(Value::Int)),
+            ]),
+        ),
+        PropOp::SetText { node, text: body } => {
+            Action::SetNode(pick(&model.nodes, *node)?, schema.text, text(*body))
+        }
+        PropOp::SetEdgeText { edge, text: body } => {
+            Action::SetEdge(pick(&model.edges, *edge)?, schema.text, text(*body))
+        }
+        PropOp::RemoveText { node } => {
+            Action::SetNode(pick(&model.nodes, *node)?, schema.text, Value::Null)
+        }
+        PropOp::SetUnique { node, value } => Action::SetNode(
+            pick(&model.nodes, *node)?,
+            schema.unique,
+            Value::Int(*value),
+        ),
+        PropOp::SetEdgeKey { edge, value } => {
+            Action::SetEdge(pick(&model.edges, *edge)?, schema.key, Value::Int(*value))
+        }
+        PropOp::Label { node, label, add } => {
+            Action::Label(pick(&model.nodes, *node)?, *label, *add)
+        }
+        PropOp::DeleteNode { node, detach } => {
+            Action::DeleteNode(pick(&model.nodes, *node)?, *detach)
+        }
+        PropOp::DeleteEdge { edge } => Action::DeleteEdge(pick(&model.edges, *edge)?),
+    })
+}
+
+/// Whether an `L1` node other than `except` holds `value` under `u`.
+fn unique_taken(model: &PropModel, schema: PropSchema, except: u64, value: &Value) -> bool {
+    model.nodes.iter().any(|(id, node)| {
+        *id != except && node.labels.contains(&1) && node.props.get(&schema.unique) == Some(value)
+    })
+}
+
+/// Whether a `T1` relationship other than `except` holds `value` under `k`.
+fn edge_key_taken(model: &PropModel, schema: PropSchema, except: u64, value: &Value) -> bool {
+    model.edges.iter().any(|(id, edge)| {
+        *id != except && edge.edge_type == 1 && edge.props.get(&schema.key) == Some(value)
+    })
+}
+
+/// Whether the engine must refuse `action`.
+fn rejected(model: &PropModel, schema: PropSchema, action: &Action) -> bool {
+    let prop = |props: &[(u32, Value)], key: u32| {
+        props
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, value)| value.clone())
+    };
+    match action {
+        Action::CreateNode(labels, props) => {
+            labels.contains(&1)
+                && prop(props, schema.unique)
+                    .is_some_and(|value| unique_taken(model, schema, u64::MAX, &value))
+        }
+        Action::CreateEdge(edge_type, _, _, props) => {
+            *edge_type == 1
+                && prop(props, schema.key)
+                    .is_some_and(|value| edge_key_taken(model, schema, u64::MAX, &value))
+        }
+        Action::SetNode(id, key, value) => {
+            *key == schema.unique
+                && !value.is_null()
+                && model.nodes[id].labels.contains(&1)
+                && unique_taken(model, schema, *id, value)
+        }
+        Action::SetEdge(id, key, value) => {
+            *key == schema.key
+                && !value.is_null()
+                && model.edges[id].edge_type == 1
+                && edge_key_taken(model, schema, *id, value)
+        }
+        Action::Label(id, label, add) => {
+            let node = &model.nodes[id];
+            *add && *label == 1
+                && !node.labels.contains(&1)
+                && node
+                    .props
+                    .get(&schema.unique)
+                    .is_some_and(|value| unique_taken(model, schema, *id, value))
+        }
+        Action::DeleteNode(id, detach) => {
+            !detach
+                && model
+                    .edges
+                    .values()
+                    .any(|edge| edge.src == *id || edge.dst == *id)
+        }
+        Action::DeleteEdge(_) => false,
+    }
+}
+
+/// Run `action`, returning the id of a created entity.
+fn run(db: &mut Database, action: &Action) -> Result<Option<u64>> {
+    Ok(match action {
+        Action::CreateNode(labels, props) => Some(db.create_node(labels, props.clone())?),
+        Action::CreateEdge(edge_type, src, dst, props) => {
+            Some(db.create_edge(*edge_type, *src, *dst, props.clone())?)
+        }
+        Action::SetNode(id, key, value) => {
+            db.set_node_property(*id, *key, value.clone())?;
+            None
+        }
+        Action::SetEdge(id, key, value) => {
+            db.set_edge_property(*id, *key, value.clone())?;
+            None
+        }
+        Action::Label(id, label, true) => {
+            db.add_node_labels(*id, &[*label])?;
+            None
+        }
+        Action::Label(id, label, false) => {
+            db.remove_node_labels(*id, &[*label])?;
+            None
+        }
+        Action::DeleteNode(id, detach) => {
+            assert!(db.delete_node(*id, *detach)?);
+            None
+        }
+        Action::DeleteEdge(id) => {
+            assert!(db.delete_edge(*id)?);
+            None
+        }
+    })
+}
+
+fn set_prop(props: &mut BTreeMap<u32, Value>, key: u32, value: &Value) {
+    if value.is_null() {
+        props.remove(&key);
+    } else {
+        props.insert(key, value.clone());
+    }
+}
+
+/// The model after `action` succeeded, creating `created` if it creates.
+fn advance(model: &mut PropModel, action: &Action, created: Option<u64>) {
+    match action {
+        Action::CreateNode(labels, props) => {
+            let node = PropNode {
+                labels: labels.iter().copied().collect(),
+                props: props.iter().cloned().collect(),
+            };
+            model.nodes.insert(created.expect("node id"), node);
+        }
+        Action::CreateEdge(edge_type, src, dst, props) => {
+            let edge = PropEdge {
+                edge_type: *edge_type,
+                src: *src,
+                dst: *dst,
+                props: props.iter().cloned().collect(),
+            };
+            model.edges.insert(created.expect("edge id"), edge);
+        }
+        Action::SetNode(id, key, value) => {
+            set_prop(
+                &mut model.nodes.get_mut(id).expect("live").props,
+                *key,
+                value,
+            );
+        }
+        Action::SetEdge(id, key, value) => {
+            set_prop(
+                &mut model.edges.get_mut(id).expect("live").props,
+                *key,
+                value,
+            );
+        }
+        Action::Label(id, label, add) => {
+            let labels = &mut model.nodes.get_mut(id).expect("live").labels;
+            if *add {
+                labels.insert(*label);
+            } else {
+                labels.remove(label);
+            }
+        }
+        Action::DeleteNode(id, _) => {
+            model.nodes.remove(id);
+            model
+                .edges
+                .retain(|_, edge| edge.src != *id && edge.dst != *id);
+        }
+        Action::DeleteEdge(id) => {
+            model.edges.remove(id);
+        }
+    }
+}
+
+/// Commit `op` on its own: a refused operation must fail and change
+/// nothing, an accepted one must succeed and advance the model.
+fn commit_one(db: &mut Database, schema: PropSchema, model: &mut PropModel, op: &PropOp) {
+    let Some(action) = resolve(model, schema, op) else {
+        return;
+    };
+    if rejected(model, schema, &action) {
+        assert!(
+            db.write(|db| run(db, &action)).is_err(),
+            "{action:?} must be refused"
+        );
+        return;
+    }
+    let created = db.write(|db| run(db, &action)).expect("accepted action");
+    advance(model, &action, created);
+    verify_near(db, model, focus(&action, created));
+}
+
+/// The entity an action touched: whether it is a relationship, and its id.
+type Focus = (bool, u64);
+
+fn focus(action: &Action, created: Option<u64>) -> Focus {
+    match action {
+        Action::CreateNode(..) => (false, created.expect("node id")),
+        Action::CreateEdge(..) => (true, created.expect("edge id")),
+        Action::SetNode(id, ..) | Action::Label(id, ..) | Action::DeleteNode(id, _) => (false, *id),
+        Action::SetEdge(id, ..) | Action::DeleteEdge(id) => (true, *id),
+    }
+}
+
+/// Apply the accepted operations of `ops` inside the open transaction,
+/// checking every read path against `model` after each. Returns the
+/// entity the last of them touched.
+fn apply_in_txn(
+    db: &mut Database,
+    schema: PropSchema,
+    model: &mut PropModel,
+    ops: &[PropOp],
+) -> Option<Focus> {
+    let mut last = None;
+    for op in ops {
+        let Some(action) = resolve(model, schema, op) else {
+            continue;
+        };
+        if rejected(model, schema, &action) {
+            continue;
+        }
+        let created = run(db, &action).expect("accepted action");
+        advance(model, &action, created);
+        let touched = focus(&action, created);
+        verify_near(db, model, touched);
+        verify_reads(db, schema, model);
+        last = Some(touched);
+    }
+    last
+}
+
+/// Read the touched entity and its nearest neighbours before anything else.
+/// Right after a write (or the end of a transaction) these are the reads a
+/// remembered leaf that went stale would answer wrongly: the write may have
+/// split that leaf, or a rollback may have taken its pages back.
+fn verify_near(db: &mut Database, model: &PropModel, (edge, id): Focus) {
+    fn around<V>(map: &BTreeMap<u64, V>, id: u64) -> Vec<u64> {
+        let below = map.range(..id).rev().take(2).map(|(key, _)| *key);
+        let above = map.range(id + 1..).take(2).map(|(key, _)| *key);
+        std::iter::once(id).chain(below).chain(above).collect()
+    }
+    if edge {
+        for id in around(&model.edges, id) {
+            let read = db.get_edge(id).expect("get");
+            let expected = model.edges.get(&id);
+            assert_eq!(read.is_some(), expected.is_some(), "edge {id} presence");
+            if let (Some(record), Some(edge)) = (read, expected) {
+                let props: Vec<(u32, Value)> = edge.props.clone().into_iter().collect();
+                assert_eq!(record.props, props, "properties of edge {id}");
+            }
+        }
+        return;
+    }
+    for id in around(&model.nodes, id) {
+        let read = db.get_node(id).expect("get");
+        let expected = model.nodes.get(&id);
+        assert_eq!(read.is_some(), expected.is_some(), "node {id} presence");
+        if let (Some(record), Some(node)) = (read, expected) {
+            let props: Vec<(u32, Value)> = node.props.clone().into_iter().collect();
+            assert_eq!(record.props, props, "properties of node {id}");
+        }
+    }
+}
+
+/// Every way of reading a record agrees with the model: whole records,
+/// single properties and labels, walked in both directions so remembered
+/// leaves are reused and abandoned.
+fn verify_reads(db: &mut Database, schema: PropSchema, model: &PropModel) {
+    let keys = [schema.text, schema.unique, schema.key, 99];
+    for (id, node) in model.nodes.iter().rev() {
+        let record = db.get_node(*id).expect("get").expect("live node");
+        let labels: Vec<u32> = node.labels.iter().copied().collect();
+        assert_eq!(record.labels, labels, "labels of node {id}");
+        let props: Vec<(u32, Value)> = node.props.clone().into_iter().collect();
+        assert_eq!(record.props, props, "properties of node {id}");
+        for key in keys {
+            let read = db.node_property(*id, key).expect("property");
+            assert_eq!(read.as_ref(), node.props.get(&key), "node {id} key {key}");
+        }
+        for label in 1..=3 {
+            let has = db.node_has_label(*id, label).expect("label");
+            assert_eq!(has, node.labels.contains(&label), "node {id} label {label}");
+        }
+    }
+    for (id, edge) in &model.edges {
+        let record = db.get_edge(*id).expect("get").expect("live edge");
+        assert_eq!(
+            (record.edge_type, record.src, record.dst),
+            (edge.edge_type, edge.src, edge.dst),
+            "endpoints of edge {id}"
+        );
+        let props: Vec<(u32, Value)> = edge.props.clone().into_iter().collect();
+        assert_eq!(record.props, props, "properties of edge {id}");
+        for key in keys {
+            let read = db.edge_property(*id, key).expect("property");
+            assert_eq!(read.as_ref(), edge.props.get(&key), "edge {id} key {key}");
+        }
+    }
+    let past = model.nodes.keys().next_back().map_or(1, |id| id + 1);
+    assert_eq!(db.node_property(past, schema.text).expect("missing"), None);
+    assert!(!db.node_has_label(past, 1).expect("missing"));
+    assert!(db.get_node(past).expect("missing").is_none());
+}
+
+/// [`verify_reads`], plus scans, index seeks and the integrity checker.
+fn verify_props(db: &mut Database, schema: PropSchema, model: &PropModel) {
+    let node_ids: Vec<u64> = model.nodes.keys().copied().collect();
+    assert_eq!(db.all_node_ids().expect("nodes"), node_ids);
+    let edge_ids: Vec<u64> = model.edges.keys().copied().collect();
+    assert_eq!(db.all_edge_ids().expect("edges"), edge_ids);
+    verify_reads(db, schema, model);
+    for value in 0..UNIQUE_VALUES {
+        let probe = Value::Int(value);
+        for (index, label) in [(schema.unique_index, 1), (schema.plain_index, 2)] {
+            let expected: Vec<u64> = model
+                .nodes
+                .iter()
+                .filter(|(_, node)| {
+                    node.labels.contains(&label) && node.props.get(&schema.unique) == Some(&probe)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            let actual = db.index_lookup(index, &probe).expect("seek");
+            assert_eq!(actual, expected, "index {index} seek for {value}");
+        }
+    }
+    let report = db.check_integrity().expect("check");
+    assert!(report.is_clean(), "{report}");
+}
+
+/// The property model a database's records describe.
+fn prop_snapshot(db: &mut Database) -> PropModel {
+    let mut model = PropModel::default();
+    for id in db.all_node_ids().expect("nodes") {
+        let record = db.get_node(id).expect("get").expect("listed node");
+        let node = PropNode {
+            labels: record.labels.into_iter().collect(),
+            props: record.props.into_iter().collect(),
+        };
+        model.nodes.insert(id, node);
+    }
+    for id in db.all_edge_ids().expect("edges") {
+        let record = db.get_edge(id).expect("get").expect("listed edge");
+        let edge = PropEdge {
+            edge_type: record.edge_type,
+            src: record.src,
+            dst: record.dst,
+            props: record.props.into_iter().collect(),
+        };
+        model.edges.insert(id, edge);
+    }
+    model
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(40))]
+
+    /// Groups of property writes commit or roll back together; a lone write
+    /// a constraint must refuse is refused without a trace. Every read path
+    /// matches the model inside and after each transaction, and after the
+    /// file is reopened.
+    #[test]
+    fn property_writes_match_the_reference_model(
+        seed in prop_seed_strategy(),
+        steps in proptest::collection::vec(
+            (proptest::collection::vec(prop_op_strategy(), 1..4), proptest::bool::weighted(0.25)),
+            1..30,
+        ),
+    ) {
+        let store = new_store();
+        let vfs = Arc::new(MemVfs::from_store(store.clone()));
+        let (mut db, schema) = create_prop_db(vfs, "props.db");
+        let mut model = PropModel::default();
+        for op in &seed {
+            commit_one(&mut db, schema, &mut model, op);
+        }
+        for (ops, rollback) in &steps {
+            if let [op] = &ops[..] && !rollback {
+                commit_one(&mut db, schema, &mut model, op);
+            } else {
+                let mut next = model.clone();
+                db.begin_write().expect("begin");
+                let touched = apply_in_txn(&mut db, schema, &mut next, ops);
+                if *rollback {
+                    db.rollback().expect("rollback");
+                } else {
+                    db.commit().expect("commit");
+                    model = next;
+                }
+                if let Some(touched) = touched {
+                    verify_near(&mut db, &model, touched);
+                }
+            }
+            verify_props(&mut db, schema, &model);
+        }
+        drop(db);
+        let vfs = Arc::new(MemVfs::from_store(store));
+        let mut db = Database::open(vfs, Path::new("props.db"), OpenMode::ReadWrite)
+            .expect("reopen");
+        verify_props(&mut db, schema, &model);
+    }
+
+    /// A commit of property writes interrupted at a random I/O operation
+    /// recovers, on reopen, to the old or the new state, never a mix.
+    #[test]
+    fn interrupted_property_commits_recover_to_a_clean_state(
+        seed in prop_seed_strategy(),
+        during in proptest::collection::vec(prop_op_strategy(), 1..16),
+        fail_after in 0u64..80,
+        torn in any::<bool>(),
+    ) {
+        let store = new_store();
+        let mut model = PropModel::default();
+        let mut next = PropModel::default();
+        let schema = {
+            let vfs = Arc::new(MemVfs::from_store(store.clone()));
+            let (mut db, schema) = create_prop_db(vfs.clone(), "crash-props.db");
+            for op in &seed {
+                commit_one(&mut db, schema, &mut model, op);
+            }
+            next.clone_from(&model);
+            db.begin_write().expect("begin");
+            let _ = apply_in_txn(&mut db, schema, &mut next, &during);
+            vfs.inject_fault(FaultConfig { fail_after_ops: Some(fail_after), torn_write: torn });
+            if db.commit().is_ok() {
+                model.clone_from(&next);
+            }
+            schema
+        };
+        let vfs = Arc::new(MemVfs::from_store(store));
+        let mut db = Database::open(vfs, Path::new("crash-props.db"), OpenMode::ReadWrite)
+            .expect("reopen recovers");
+        let recovered = prop_snapshot(&mut db);
+        prop_assert!(recovered == model || recovered == next, "recovered a mixed state");
+        verify_props(&mut db, schema, &recovered);
+    }
+}
