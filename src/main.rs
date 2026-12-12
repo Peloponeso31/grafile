@@ -1145,9 +1145,15 @@ fn quote_literal(value: &Value) -> String {
     match value {
         Value::Null => "NULL".to_owned(),
         Value::Bool(value) => value.to_string(),
-        Value::Int(_) | Value::Float(_) => format_value(value),
+        Value::Int(_) => format_value(value),
+        // Cypher has no literal for these, so write expressions that give them.
+        Value::Float(float) if float.is_nan() => "0.0 / 0.0".to_owned(),
+        Value::Float(float) if float.is_infinite() => {
+            format!("{}1.0 / 0.0", if *float < 0.0 { "-" } else { "" })
+        }
+        Value::Float(_) => format_value(value),
         Value::Decimal(_) => format!("{}m", format_value(value)),
-        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
+        Value::Text(text) => cypher_string(text),
         Value::Bytes(bytes) => format!("x'{}'", hex(bytes)),
         Value::List(items) => {
             let inner: Vec<String> = items.iter().map(quote_literal).collect();
@@ -1156,18 +1162,58 @@ fn quote_literal(value: &Value) -> String {
         Value::Map(entries) => {
             let inner: Vec<String> = entries
                 .iter()
-                .map(|(key, item)| format!("{key}: {}", quote_literal(item)))
+                .map(|(key, item)| format!("{}: {}", cypher_key(key), quote_literal(item)))
                 .collect();
             format!("{{{}}}", inner.join(", "))
         }
         Value::Node(_) | Value::Edge(_) => compact_entity(value),
-        Value::Date(_)
-        | Value::LocalTime(_)
-        | Value::Time(_)
-        | Value::LocalDateTime(_)
-        | Value::DateTime(_)
-        | Value::Duration(_)
-        | Value::Point(_) => format_value(value),
+        Value::Date(_) => temporal_call("date", value),
+        Value::LocalTime(_) => temporal_call("localtime", value),
+        Value::Time(_) => temporal_call("time", value),
+        Value::LocalDateTime(_) => temporal_call("localdatetime", value),
+        Value::DateTime(_) => temporal_call("datetime", value),
+        Value::Duration(_) => temporal_call("duration", value),
+        // A point already renders as its constructor call.
+        Value::Point(_) => format_value(value),
+    }
+}
+
+/// A temporal value as the constructor call that parses its text back.
+fn temporal_call(function: &str, value: &Value) -> String {
+    format!("{function}('{}')", format_value(value))
+}
+
+/// `text` as a Cypher string literal: single-quoted, with backslash escapes
+/// for quotes, backslashes and line breaks.
+fn cypher_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for ch in text.chars() {
+        match ch {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// A map key as Cypher source: bare when it lexes as an identifier,
+/// backtick-quoted (with backticks doubled) otherwise.
+fn cypher_key(key: &str) -> Cow<'_, str> {
+    let mut chars = key.chars();
+    let bare = chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    if bare {
+        Cow::Borrowed(key)
+    } else {
+        Cow::Owned(format!("`{}`", key.replace('`', "``")))
     }
 }
 
@@ -2362,5 +2408,21 @@ mod tests {
         assert!(Cli::parse(&strings(&["--param", "novalue"])).is_err());
         assert!(Cli::parse(&strings(&["--init"])).is_err());
         assert!(Cli::parse(&strings(&["--timeout", "-5"])).is_err());
+    }
+
+    #[test]
+    fn cypher_strings_and_keys_read_back_as_written() {
+        assert_eq!(cypher_string("plain"), "'plain'");
+        assert_eq!(
+            cypher_string("it's \\ \"q\"\n\r\t"),
+            "'it\\'s \\\\ \"q\"\\n\\r\\t'"
+        );
+        assert_eq!(cypher_key("name_1"), "name_1");
+        assert_eq!(cypher_key("_x"), "_x");
+        assert_eq!(cypher_key("1a"), "`1a`");
+        assert_eq!(cypher_key("a b"), "`a b`");
+        assert_eq!(cypher_key("a`b"), "`a``b`");
+        assert_eq!(cypher_key(""), "``");
+        assert_eq!(cypher_key("\u{e9}"), "`\u{e9}`");
     }
 }

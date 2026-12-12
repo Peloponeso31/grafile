@@ -574,6 +574,11 @@ impl<'a> Parser<'a> {
             && self.peek() != Some(Token::RBrace)
         {
             if matches!(clauses.last(), Some(Clause::Return { .. })) {
+                // Only a clause is out of place here; for anything else the
+                // clause parser's own error names what was found.
+                let start = self.pos;
+                self.nested(Self::parse_clause)?;
+                self.pos = start;
                 return self.fail("RETURN can only be used at the end of the query");
             }
             clauses.push(self.nested(Self::parse_clause)?);
@@ -2348,17 +2353,21 @@ fn unescape_string(raw: &str) -> Result<String> {
             '"' => out.push('"'),
             '0' => out.push('\0'),
             'u' => {
-                let mut code = String::with_capacity(4);
-                for _ in 0..4 {
-                    let Some(hex) = chars.next() else {
-                        return Err(Error::syntax("incomplete \\u escape"));
+                let mut value = unicode_escape(&mut chars)?;
+                // A UTF-16 surrogate pair, as JSON writes characters past
+                // U+FFFF, spans two escapes.
+                if (0xD800..0xDC00).contains(&value) {
+                    let low = match (chars.next(), chars.next()) {
+                        (Some('\\'), Some('u')) => unicode_escape(&mut chars)?,
+                        _ => return Err(Error::syntax("unpaired surrogate in \\u escape")),
                     };
-                    code.push(hex);
+                    if !(0xDC00..0xE000).contains(&low) {
+                        return Err(Error::syntax("unpaired surrogate in \\u escape"));
+                    }
+                    value = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
                 }
-                let value = u32::from_str_radix(&code, 16)
-                    .map_err(|_| Error::syntax(format!("invalid \\u escape \\u{code}")))?;
                 let ch = char::from_u32(value)
-                    .ok_or_else(|| Error::syntax(format!("invalid \\u escape \\u{code}")))?;
+                    .ok_or_else(|| Error::syntax(format!("invalid \\u escape \\u{value:04x}")))?;
                 out.push(ch);
             }
             other => {
@@ -2367,6 +2376,16 @@ fn unescape_string(raw: &str) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+/// The four hex digits after `\\u`, as a code unit.
+fn unicode_escape(chars: &mut std::str::Chars<'_>) -> Result<u32> {
+    let code: String = chars.take(4).collect();
+    if code.len() != 4 || !code.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Error::syntax(format!("invalid \\u escape \\u{code}")));
+    }
+    u32::from_str_radix(&code, 16)
+        .map_err(|_| Error::syntax(format!("invalid \\u escape \\u{code}")))
 }
 
 fn describe(token: Token) -> String {
@@ -3025,5 +3044,22 @@ mod tests {
         };
         assert!(*with_headers);
         assert_eq!(*field_terminator, None);
+    }
+
+    #[test]
+    fn unicode_escapes_take_exactly_four_hex_digits() {
+        let mut chars = "00e9rest".chars();
+        assert_eq!(unicode_escape(&mut chars).expect("escape"), 0xe9);
+        assert_eq!(chars.as_str(), "rest");
+        for code in ["12", "+123", "12g4", "", "\u{e9}12"] {
+            assert!(unicode_escape(&mut code.chars()).is_err(), "{code}");
+        }
+        assert_eq!(
+            unescape_string("\\ud83c\\udf89").expect("pair"),
+            "\u{1f389}"
+        );
+        for text in ["\\ud83c", "\\ud83c\\u0041", "\\udf89", "\\ud83cx"] {
+            assert!(unescape_string(text).is_err(), "{text}");
+        }
     }
 }

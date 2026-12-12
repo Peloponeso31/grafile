@@ -542,3 +542,30 @@ fn parameters_cannot_smuggle_in_writes() {
     let output = run(&[db, "-c", "MATCH (n) RETURN count(n) AS c"], None);
     assert!(stdout(&output).contains("| 0 |"), "{}", stdout(&output));
 }
+
+#[test]
+fn quote_mode_writes_cypher_that_reads_back_the_same_values() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("quote.db");
+    let db = db.to_str().expect("path");
+    let quote = |expression: &str| {
+        let output = run(
+            &[db],
+            Some(&format!(".mode quote\nRETURN {expression} AS v;\n")),
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        let text = stdout(&output);
+        text.lines().last().expect("a row").to_owned()
+    };
+    let source = r#"[date('2020-01-01'), localtime('10:00:00.5'), time('10:00+01:00'),
+        localdatetime('2020-01-01T10:00'), datetime('2020-01-01T10:00[Europe/Paris]'),
+        duration('P1M2DT3.5S'), point({x: 1, y: 2}), point({latitude: 1, longitude: 2}),
+        'it\'s \\ "q"\n\ttab', {`a b`: 1, match: 2, `x``y`: [null, true]},
+        0.0 / 0.0, 1.0 / 0, -1.0 / 0, 0.1 + 0.2, 1.50m, -7]"#;
+    let quoted = quote(source);
+    assert!(
+        quoted.starts_with("[date('2020-01-01'), localtime("),
+        "{quoted}"
+    );
+    assert_eq!(quote(&quoted), quoted);
+}
