@@ -336,3 +336,64 @@ fn journal_of_a_symlinked_database_sits_beside_the_real_file() {
     );
     assert_clean(&path);
 }
+
+/// A writer whose inserts split an index root moves it; another connection
+/// must follow the move, or its seeks see only the old root's part of the
+/// tree and miss rows (and duplicate keys).
+#[test]
+fn index_roots_moved_by_another_connection_are_followed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = create(&dir);
+    let mut writer = open(&path);
+    writer
+        .execute("CREATE CONSTRAINT p_seed FOR (n:P) REQUIRE n.seed IS UNIQUE")
+        .expect("constraint");
+    writer
+        .execute("CREATE INDEX r_w FOR ()-[r:R]-() ON (r.w)")
+        .expect("edge index");
+    writer
+        .execute("CREATE FULLTEXT INDEX p_text FOR (n:P) ON EACH [n.text]")
+        .expect("fulltext index");
+    writer
+        .execute("CREATE (:P {seed: 0, text: 'word0'})-[:R {w: 0}]->(:Q)")
+        .expect("first rows");
+    let mut reader = open(&path);
+    assert_eq!(
+        scalar(&mut reader, "MATCH (n:P {seed: 0}) RETURN count(n)"),
+        "1"
+    );
+    assert_eq!(
+        scalar(&mut reader, "MATCH ()-[r:R {w: 0}]->() RETURN count(r)"),
+        "1"
+    );
+
+    writer
+        .execute(
+            "UNWIND range(1, 20000) AS i \
+             CREATE (:P {seed: i, text: 'word' + toString(i)})-[:R {w: i}]->(:Q)",
+        )
+        .expect("bulk insert");
+
+    assert_eq!(
+        scalar(&mut reader, "MATCH (n:P {seed: 19999}) RETURN count(n)"),
+        "1"
+    );
+    assert_eq!(
+        scalar(&mut reader, "MATCH ()-[r:R {w: 19999}]->() RETURN count(r)"),
+        "1"
+    );
+    assert_eq!(
+        scalar(
+            &mut reader,
+            "CALL db.index.fulltext.queryNodes('p_text', 'word19999') YIELD node \
+             RETURN count(node)"
+        ),
+        "1"
+    );
+    let duplicate = reader
+        .execute("CREATE (:P {seed: 19999})")
+        .expect_err("the unique constraint holds across connections");
+    assert_eq!(duplicate.code(), ErrorCode::Constraint, "{duplicate}");
+    drop((writer, reader));
+    assert_clean(&path);
+}

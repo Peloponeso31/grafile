@@ -516,3 +516,51 @@ fn scans_that_rewrite_their_own_records_visit_each_row_once() {
         [["1000"]]
     );
 }
+
+/// Writes over graph-free input apply row by row; the result must be what
+/// eager evaluation gives: rows in input order, and a failing row undoes
+/// the rows already applied.
+#[test]
+fn streamed_bulk_writes_match_eager_semantics() {
+    let mut conn = connection();
+    conn.execute("UNWIND [3, 1, 2] AS i CREATE (:Row {i: i})")
+        .expect("create");
+    assert_eq!(
+        query(&mut conn, "MATCH (n:Row) RETURN n.i ORDER BY id(n)"),
+        vec![vec!["3"], vec!["1"], vec!["2"]]
+    );
+
+    let failed = conn.execute("UNWIND [1, 2, 0] AS i CREATE (:Row {inverse: 10 / i})");
+    assert!(failed.is_err(), "the third row divides by zero");
+    assert_eq!(
+        query(&mut conn, "MATCH (n:Row) RETURN count(n)"),
+        vec![vec!["3"]]
+    );
+
+    conn.begin().expect("begin");
+    let failed = conn.execute("UNWIND [5, 0] AS i CREATE (:Row {inverse: 10 / i})");
+    assert!(failed.is_err());
+    assert!(
+        conn.commit().is_err(),
+        "the failed statement dooms the transaction"
+    );
+    assert_eq!(
+        query(&mut conn, "MATCH (n:Row) RETURN count(n)"),
+        vec![vec!["3"]]
+    );
+
+    // A write whose input reads the graph still sees only the rows that
+    // existed before it began.
+    conn.execute("MATCH (n:Row) CREATE (:Row {copy: true})")
+        .expect("copy");
+    assert_eq!(
+        query(&mut conn, "MATCH (n:Row) RETURN count(n)"),
+        vec![vec!["6"]]
+    );
+    conn.execute("UNWIND range(1, 4) AS i MERGE (:Key {k: i % 2})")
+        .expect("merge");
+    assert_eq!(
+        query(&mut conn, "MATCH (k:Key) RETURN count(k)"),
+        vec![vec!["2"]]
+    );
+}

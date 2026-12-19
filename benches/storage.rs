@@ -9,6 +9,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use grafile::btree::{Btree, TreeKind};
 use grafile::matrix::Fragment;
 use grafile::pager::Pager;
+use grafile::vfs::StdVfs;
 use grafile::vfs::mem::MemVfs;
 use std::hint::black_box;
 
@@ -109,6 +110,29 @@ fn bench_pager_commit(c: &mut Criterion) {
     });
 }
 
+/// One small B+tree insert per commit on a real file, so the timing includes
+/// the journal and database syncs that dominate commit latency on disk.
+fn bench_pager_commit_file(c: &mut Criterion) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("bench-commit-file.db");
+    let mut pager = Pager::create(Arc::new(StdVfs), &path, PAGE_SIZE).expect("pager");
+    pager.begin_write().expect("begin");
+    let mut tree = Btree::create(&mut pager, TreeKind::Table).expect("tree");
+    pager.commit().expect("commit");
+    // Criterion calls the closure more than once; keys must stay unique.
+    let mut key = 0u64;
+
+    c.bench_function("pager_commit_small_transaction_file", |b| {
+        b.iter(|| {
+            pager.begin_write().expect("begin");
+            key += 1;
+            tree.insert(&mut pager, &key.to_be_bytes(), b"value")
+                .expect("insert");
+            pager.commit().expect("commit");
+        });
+    });
+}
+
 fn bench_pager_freelist(c: &mut Criterion) {
     const PAGES: u32 = 512;
     let mut pager = open_pager("bench-freelist.db");
@@ -204,6 +228,7 @@ criterion_group!(
     bench_btree_lookup_cold_cache,
     bench_btree_scan,
     bench_pager_commit,
+    bench_pager_commit_file,
     bench_pager_freelist,
     bench_btree_overflow,
     bench_dense_fragment

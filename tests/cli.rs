@@ -569,3 +569,60 @@ fn quote_mode_writes_cypher_that_reads_back_the_same_values() {
     );
     assert_eq!(quote(&quoted), quoted);
 }
+
+/// What a piped session printed after switching to `mode`, past the banner
+/// and setting notes.
+fn after_mode(output: &Output, mode: &str) -> String {
+    let printed = stdout(output);
+    let note = format!("mode: {mode}\n");
+    match printed.split_once(&note) {
+        Some((_, rest)) => rest.to_owned(),
+        None => panic!("no `{note}` in {printed:?}"),
+    }
+}
+
+/// Row-per-line modes print rows as the query produces them: the same text
+/// as before, rows ahead of a failure still reach stdout, and writes still
+/// acknowledge with `OK`.
+#[test]
+fn row_modes_stream_their_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("stream.db");
+    let db = db.to_str().expect("path");
+    let query = "UNWIND range(1, 3) AS x RETURN x, 'v' + toString(x) AS v;\n";
+    let expected = [
+        ("csv", "x,v\r\n1,v1\r\n2,v2\r\n3,v3\r\n"),
+        ("list", "x|v\n1|v1\n2|v2\n3|v3\n"),
+        ("tabs", "x\tv\n1\tv1\n2\tv2\n3\tv3\n"),
+        ("quote", "1,'v1'\n2,'v2'\n3,'v3'\n"),
+        (
+            "json",
+            "{\"x\":1,\"v\":\"v1\"}\n{\"x\":2,\"v\":\"v2\"}\n{\"x\":3,\"v\":\"v3\"}\n",
+        ),
+        ("line", "x: 1\nv: v1\n\nx: 2\nv: v2\n\nx: 3\nv: v3\n"),
+    ];
+    for (mode, text) in expected {
+        let output = run(&[db], Some(&format!(".headers on\n.mode {mode}\n{query}")));
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(after_mode(&output, mode), text, "{mode}");
+    }
+
+    let failing = run(
+        &[db],
+        Some(".mode list\nUNWIND [1, 2, 0] AS x RETURN 10 / x AS y;\n"),
+    );
+    assert_eq!(
+        after_mode(&failing, "list"),
+        "y\n10\n5\n",
+        "rows before the failure print"
+    );
+    assert!(
+        stderr(&failing).contains("/ by zero"),
+        "{}",
+        stderr(&failing)
+    );
+
+    let created = run(&[db], Some(".mode csv\nCREATE (:Streamed);\n"));
+    assert!(created.status.success(), "{}", stderr(&created));
+    assert_eq!(after_mode(&created, "csv"), "OK\n");
+}

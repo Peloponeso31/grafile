@@ -625,6 +625,14 @@ pub enum Op {
         /// Register holding the list.
         list: u32,
     },
+    /// Start unwinding `range(start, end[, step])` without building the
+    /// list; [`Op::UnwindNext`] yields its integers one at a time.
+    UnwindRange {
+        /// Cursor slot.
+        cursor: u32,
+        /// Registers holding `range()`'s two or three arguments.
+        args: Vec<u32>,
+    },
     /// Advance the unwind cursor, binding the element; jump when exhausted.
     UnwindNext {
         /// Cursor slot.
@@ -1074,22 +1082,97 @@ pub struct Program {
 /// Execute a program and return its result rows.
 pub fn execute(db: &mut Database, program: &Program) -> Result<Vec<Vec<Value>>> {
     db.clear_deleted();
-    let mut executor = Executor {
-        db,
-        program,
-        regs: vec![Reg::Value(Value::Null); program.register_count],
-        cursors: (0..program.cursor_count).map(|_| Cursor::Empty).collect(),
-        results: Vec::new(),
-        key_ids: vec![None; program.constants.len()],
-        label_ids: vec![None; program.constants.len()],
-        statement_time: system_local_datetime(),
-        pc: 0,
-        steps: 0,
-        batch_rows: 0,
-        regex: RegexCache::default(),
-    };
+    let mut executor = Executor::resume(db, program, Frame::new(program), false);
     executor.run()?;
-    Ok(executor.results)
+    Ok(executor.frame.results)
+}
+
+/// A program run on demand, one result row at a time.
+///
+/// It owns its program and the machine state between rows (registers,
+/// cursors, the program counter), but not the database: every call borrows
+/// it again, so the caller keeps the connection usable for reading entities
+/// between rows. Rows produced so far are the only rows held in memory.
+pub struct Execution {
+    program: Program,
+    /// `None` only if a run panicked, which ends the execution.
+    frame: Option<Frame>,
+}
+
+impl Execution {
+    /// Prepare `program` to run against `db`.
+    pub fn new(db: &mut Database, program: Program) -> Self {
+        db.clear_deleted();
+        let frame = Some(Frame::new(&program));
+        Self { program, frame }
+    }
+
+    /// The program being run.
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    /// Give the program back, ending the execution.
+    pub fn into_program(self) -> Program {
+        self.program
+    }
+
+    /// Run until the program produces its next row.
+    ///
+    /// # Arguments
+    ///
+    /// * `db` - The database the execution was created against
+    ///
+    /// # Returns
+    ///
+    /// The next row, or `None` once the program has halted.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error the program failed with; the execution is then
+    /// finished and produces no more rows.
+    pub fn next_row(&mut self, db: &mut Database) -> Result<Option<Vec<Value>>> {
+        self.run(db, true)?;
+        Ok(self.frame.as_mut().and_then(|frame| frame.results.pop()))
+    }
+
+    /// Run the program to its end without pausing.
+    ///
+    /// # Arguments
+    ///
+    /// * `db` - The database the execution was created against
+    ///
+    /// # Returns
+    ///
+    /// The rows not yet returned by [`Execution::next_row`], and the error
+    /// the program failed with, if any: rows produced before a failure are
+    /// kept.
+    pub fn finish(&mut self, db: &mut Database) -> (Vec<Vec<Value>>, Result<()>) {
+        let result = self.run(db, false);
+        let rows = self
+            .frame
+            .as_mut()
+            .map(|frame| std::mem::take(&mut frame.results))
+            .unwrap_or_default();
+        (rows, result)
+    }
+
+    fn run(&mut self, db: &mut Database, pause_on_row: bool) -> Result<()> {
+        // The frame moves into the executor and back out: a few words
+        // copied per call, not per instruction.
+        let Some(frame) = self.frame.take() else {
+            return Ok(());
+        };
+        let mut executor = Executor::resume(db, &self.program, frame, pause_on_row);
+        let result = executor.run();
+        let mut frame = executor.frame;
+        if result.is_err() {
+            // Never resume past a failed instruction.
+            frame.pc = self.program.ops.len();
+        }
+        self.frame = Some(frame);
+        result
+    }
 }
 
 /// Maximum instructions executed per query, guarding against runaway loops.
@@ -1121,6 +1204,8 @@ enum Cursor {
         items: Arc<[Value]>,
         pos: usize,
     },
+    /// The integers of an unwound `range()` not yet produced.
+    Range(RangeSpec),
     /// Aggregation groups keyed by their grouping values.
     Aggregate {
         groups: BTreeMap<Vec<Reg>, Vec<AggState>>,
@@ -1254,9 +1339,8 @@ impl TopK {
     }
 }
 
-struct Executor<'a> {
-    db: &'a mut Database,
-    program: &'a Program,
+/// Machine state that outlives one run of the executor.
+struct Frame {
     regs: Vec<Reg>,
     cursors: Vec<Cursor>,
     results: Vec<Vec<Value>>,
@@ -1272,11 +1356,55 @@ struct Executor<'a> {
     regex: RegexCache,
 }
 
+impl Frame {
+    fn new(program: &Program) -> Self {
+        Self {
+            regs: vec![Reg::Value(Value::Null); program.register_count],
+            cursors: (0..program.cursor_count).map(|_| Cursor::Empty).collect(),
+            results: Vec::new(),
+            key_ids: vec![None; program.constants.len()],
+            label_ids: vec![None; program.constants.len()],
+            statement_time: system_local_datetime(),
+            pc: 0,
+            steps: 0,
+            batch_rows: 0,
+            regex: RegexCache::default(),
+        }
+    }
+}
+
+struct Executor<'a> {
+    db: &'a mut Database,
+    program: &'a Program,
+    frame: Frame,
+    /// The run loop stops when `pc` reaches this: the program's length, or
+    /// zero once a row is ready and the caller asked to pause on rows. It
+    /// replaces the length check the loop needs anyway, so pausing costs
+    /// nothing per instruction.
+    end: usize,
+    pause_on_row: bool,
+}
+
 impl<'a> Executor<'a> {
+    fn resume(
+        db: &'a mut Database,
+        program: &'a Program,
+        frame: Frame,
+        pause_on_row: bool,
+    ) -> Self {
+        Self {
+            db,
+            program,
+            frame,
+            end: program.ops.len(),
+            pause_on_row,
+        }
+    }
+
     fn run(&mut self) -> Result<()> {
-        while self.pc < self.program.ops.len() {
-            self.steps += 1;
-            if self.steps > MAX_STEPS {
+        while self.frame.pc < self.end {
+            self.frame.steps += 1;
+            if self.frame.steps > MAX_STEPS {
                 return Err(Error::new(
                     ErrorCode::Range,
                     "query exceeded the execution step limit",
@@ -1285,8 +1413,8 @@ impl<'a> Executor<'a> {
             // `program` is a shared reference that outlives `self`, so the
             // instruction is borrowed rather than cloned per step.
             let program: &'a Program = self.program;
-            let op = &program.ops[self.pc];
-            self.pc += 1;
+            let op = &program.ops[self.frame.pc];
+            self.frame.pc += 1;
             self.step(op)?;
         }
         Ok(())
@@ -1312,7 +1440,7 @@ impl<'a> Executor<'a> {
                         Vec::new()
                     }
                 };
-                self.cursors[*cursor as usize] = Cursor::Ids {
+                self.frame.cursors[*cursor as usize] = Cursor::Ids {
                     ids,
                     pos: 0,
                     is_edge: false,
@@ -1323,7 +1451,7 @@ impl<'a> Executor<'a> {
                     Some(edge_type) => self.db.edges_of_type(*edge_type)?,
                     None => self.db.all_edge_ids()?,
                 };
-                self.cursors[*cursor as usize] = Cursor::Ids {
+                self.frame.cursors[*cursor as usize] = Cursor::Ids {
                     ids,
                     pos: 0,
                     is_edge: true,
@@ -1336,7 +1464,7 @@ impl<'a> Executor<'a> {
             } => {
                 let value = self.reg_value(*value)?;
                 let ids = self.db.index_lookup(*index, &value)?;
-                self.cursors[*cursor as usize] = Cursor::Ids {
+                self.frame.cursors[*cursor as usize] = Cursor::Ids {
                     ids,
                     pos: 0,
                     is_edge: false,
@@ -1352,7 +1480,7 @@ impl<'a> Executor<'a> {
                 let types = self.resolve_types(types, *any_type)?;
                 // Expanding from a null binding (an optional match that
                 // missed) matches nothing instead of failing.
-                let items = match (&types, &self.regs[*src as usize]) {
+                let items = match (&types, &self.frame.regs[*src as usize]) {
                     (Some(types), _) if types.is_empty() => Vec::new(),
                     (_, Reg::Value(Value::Null)) => Vec::new(),
                     (None, _) => {
@@ -1384,10 +1512,10 @@ impl<'a> Executor<'a> {
                         }
                     }
                 };
-                self.cursors[*cursor as usize] = Cursor::Expand { items, pos: 0 };
+                self.frame.cursors[*cursor as usize] = Cursor::Expand { items, pos: 0 };
             }
             Op::Rewind { cursor, target } => {
-                let empty = match &mut self.cursors[*cursor as usize] {
+                let empty = match &mut self.frame.cursors[*cursor as usize] {
                     Cursor::Ids { ids, pos, .. } => {
                         *pos = 0;
                         ids.is_empty()
@@ -1399,11 +1527,11 @@ impl<'a> Executor<'a> {
                     _ => return Err(Error::internal("Rewind on a non-loop cursor")),
                 };
                 if empty {
-                    self.pc = *target as usize;
+                    self.frame.pc = *target as usize;
                 }
             }
             Op::Next { cursor, target } => {
-                let exhausted = match &mut self.cursors[*cursor as usize] {
+                let exhausted = match &mut self.frame.cursors[*cursor as usize] {
                     Cursor::Ids { ids, pos, .. } => {
                         *pos += 1;
                         *pos >= ids.len()
@@ -1415,11 +1543,11 @@ impl<'a> Executor<'a> {
                     _ => return Err(Error::internal("Next on a non-loop cursor")),
                 };
                 if exhausted {
-                    self.pc = *target as usize;
+                    self.frame.pc = *target as usize;
                 }
             }
             Op::Bind { cursor, dest } => {
-                let reg = match &self.cursors[*cursor as usize] {
+                let reg = match &self.frame.cursors[*cursor as usize] {
                     Cursor::Ids { ids, pos, is_edge } => {
                         let id = *ids
                             .get(*pos)
@@ -1432,17 +1560,17 @@ impl<'a> Executor<'a> {
                     }
                     _ => return Err(Error::internal("Bind on a non-id cursor")),
                 };
-                self.regs[*dest as usize] = reg;
+                self.frame.regs[*dest as usize] = reg;
             }
             Op::BindExpand { cursor, edge, node } => {
-                let (edge_id, node_id) = match &self.cursors[*cursor as usize] {
+                let (edge_id, node_id) = match &self.frame.cursors[*cursor as usize] {
                     Cursor::Expand { items, pos } => *items
                         .get(*pos)
                         .ok_or_else(|| Error::internal("BindExpand on exhausted cursor"))?,
                     _ => return Err(Error::internal("BindExpand on a non-expand cursor")),
                 };
-                self.regs[*edge as usize] = Reg::Edge(edge_id);
-                self.regs[*node as usize] = Reg::Node(node_id);
+                self.frame.regs[*edge as usize] = Reg::Edge(edge_id);
+                self.frame.regs[*node as usize] = Reg::Node(node_id);
             }
             Op::Column { target, key, dest } => {
                 let value = if *key == NO_KEY {
@@ -1450,7 +1578,7 @@ impl<'a> Executor<'a> {
                 } else {
                     self.column_value(*target, *key)?
                 };
-                self.regs[*dest as usize] = Reg::Value(value);
+                self.frame.regs[*dest as usize] = Reg::Value(value);
             }
             Op::Constant { dest, value } => {
                 let constant = self
@@ -1458,13 +1586,13 @@ impl<'a> Executor<'a> {
                     .constants
                     .get(*value as usize)
                     .ok_or_else(|| Error::internal("constant index out of range"))?;
-                self.regs[*dest as usize] = Reg::Value(constant.clone());
+                self.frame.regs[*dest as usize] = Reg::Value(constant.clone());
             }
             Op::Copy { dest, src } => {
-                self.regs[*dest as usize] = self.regs[*src as usize].clone();
+                self.frame.regs[*dest as usize] = self.frame.regs[*src as usize].clone();
             }
             Op::Null { dest } => {
-                self.regs[*dest as usize] = Reg::Value(Value::Null);
+                self.frame.regs[*dest as usize] = Reg::Value(Value::Null);
             }
             Op::Unary { op, src, dest } => {
                 let value = self.reg_value(*src)?;
@@ -1493,7 +1621,7 @@ impl<'a> Executor<'a> {
                         }
                     },
                 };
-                self.regs[*dest as usize] = Reg::Value(result);
+                self.frame.regs[*dest as usize] = Reg::Value(result);
             }
             Op::Binary {
                 op,
@@ -1503,11 +1631,11 @@ impl<'a> Executor<'a> {
             } => {
                 let result = binary_op(
                     *op,
-                    &self.regs[*left as usize].as_value(),
-                    &self.regs[*right as usize].as_value(),
-                    &mut self.regex,
+                    &self.frame.regs[*left as usize].as_value(),
+                    &self.frame.regs[*right as usize].as_value(),
+                    &mut self.frame.regex,
                 )?;
-                self.regs[*dest as usize] = Reg::Value(result);
+                self.frame.regs[*dest as usize] = Reg::Value(result);
             }
             Op::Subscript { base, index, dest } => {
                 let base_value = self.reg_value(*base)?;
@@ -1556,7 +1684,7 @@ impl<'a> Executor<'a> {
                         )));
                     }
                 };
-                self.regs[*dest as usize] = normalize_reg(result);
+                self.frame.regs[*dest as usize] = normalize_reg(result);
             }
             Op::Slice {
                 base,
@@ -1600,7 +1728,7 @@ impl<'a> Executor<'a> {
                         )));
                     }
                 };
-                self.regs[*dest as usize] = normalize_reg(result);
+                self.frame.regs[*dest as usize] = normalize_reg(result);
             }
             Op::BuildList { dest, items } => {
                 let values: Vec<Value> = items
@@ -1611,12 +1739,12 @@ impl<'a> Executor<'a> {
                         Ok(value)
                     })
                     .collect::<Result<_>>()?;
-                self.regs[*dest as usize] = Reg::Value(Value::List(values.into()));
+                self.frame.regs[*dest as usize] = Reg::Value(Value::List(values.into()));
             }
             Op::Property { target, name, dest } => {
                 // Keys may be created by the very statement that reads them,
                 // so resolve lazily and only cache successful lookups.
-                let key = match self.key_ids.get(*name as usize).copied() {
+                let key = match self.frame.key_ids.get(*name as usize).copied() {
                     Some(Some(key)) => Some(key),
                     Some(None) => {
                         let Value::Text(key_name) = &self.program.constants[*name as usize] else {
@@ -1624,13 +1752,13 @@ impl<'a> Executor<'a> {
                         };
                         let resolved = self.db.property_key_id(key_name);
                         if resolved.is_some() {
-                            self.key_ids[*name as usize] = resolved;
+                            self.frame.key_ids[*name as usize] = resolved;
                         }
                         resolved
                     }
                     None => return Err(Error::internal("constant index out of range")),
                 };
-                let value = match self.regs[*target as usize].clone() {
+                let value = match self.frame.regs[*target as usize].clone() {
                     Reg::Value(Value::Null) => Value::Null,
                     Reg::Node(id) | Reg::Value(Value::Node(id)) => {
                         if self.db.node_deleted(id) {
@@ -1689,11 +1817,11 @@ impl<'a> Executor<'a> {
                         )));
                     }
                 };
-                self.regs[*dest as usize] = Reg::Value(value);
+                self.frame.regs[*dest as usize] = Reg::Value(value);
             }
             Op::IsNull { src, dest } => {
                 let value = self.reg_value(*src)?;
-                self.regs[*dest as usize] = Reg::Value(Value::Bool(value.is_null()));
+                self.frame.regs[*dest as usize] = Reg::Value(Value::Bool(value.is_null()));
             }
             Op::TypeCheck {
                 src,
@@ -1702,7 +1830,7 @@ impl<'a> Executor<'a> {
                 ty,
             } => {
                 let accepted = ty.accepts(&self.reg_value(*src)?);
-                self.regs[*dest as usize] = Reg::Value(Value::Bool(accepted != *negated));
+                self.frame.regs[*dest as usize] = Reg::Value(Value::Bool(accepted != *negated));
             }
             Op::HasLabel { node, label, dest } => {
                 let value = self.reg_value(*node)?;
@@ -1724,7 +1852,7 @@ impl<'a> Executor<'a> {
                     }
                     // The label of a null value is null.
                     Value::Null => {
-                        self.regs[*dest as usize] = normalize_reg(Value::Null);
+                        self.frame.regs[*dest as usize] = normalize_reg(Value::Null);
                         return Ok(());
                     }
                     other => {
@@ -1734,7 +1862,7 @@ impl<'a> Executor<'a> {
                         )));
                     }
                 };
-                self.regs[*dest as usize] = Reg::Value(Value::Bool(result));
+                self.frame.regs[*dest as usize] = Reg::Value(Value::Bool(result));
             }
             Op::Function { func, args, dest } => {
                 let values: Vec<Value> = args
@@ -1742,7 +1870,7 @@ impl<'a> Executor<'a> {
                     .map(|arg| self.reg_value(*arg))
                     .collect::<Result<_>>()?;
                 let result = self.call_function(*func, &values)?;
-                self.regs[*dest as usize] = normalize_reg(result);
+                self.frame.regs[*dest as usize] = normalize_reg(result);
             }
             Op::BuildMap { dest, pairs } => {
                 let mut entries = Vec::with_capacity(pairs.len());
@@ -1751,7 +1879,7 @@ impl<'a> Executor<'a> {
                     check_nesting(&value)?;
                     entries.push((std::sync::Arc::<str>::from(key.as_str()), value));
                 }
-                self.regs[*dest as usize] = Reg::Value(Value::Map(entries.into()));
+                self.frame.regs[*dest as usize] = Reg::Value(Value::Map(entries.into()));
             }
             Op::MapProjection {
                 base,
@@ -1781,11 +1909,11 @@ impl<'a> Executor<'a> {
                     }
                     Value::Map(entries.into())
                 };
-                self.regs[*dest as usize] = Reg::Value(projected);
+                self.frame.regs[*dest as usize] = Reg::Value(projected);
             }
-            Op::IfNot { reg, target } => match self.regs[*reg as usize].as_value().as_ref() {
+            Op::IfNot { reg, target } => match self.frame.regs[*reg as usize].as_value().as_ref() {
                 Value::Bool(true) => {}
-                Value::Bool(false) | Value::Null => self.pc = *target as usize,
+                Value::Bool(false) | Value::Null => self.frame.pc = *target as usize,
                 other => {
                     return Err(Error::type_error(format!(
                         "predicate must be a boolean, got {}",
@@ -1794,28 +1922,31 @@ impl<'a> Executor<'a> {
                 }
             },
             Op::Goto { target } => {
-                self.pc = *target as usize;
+                self.frame.pc = *target as usize;
             }
             Op::Gosub { ret, target } => {
-                self.regs[*ret as usize] = Reg::Value(Value::Int(self.pc as i64));
-                self.pc = *target as usize;
+                self.frame.regs[*ret as usize] = Reg::Value(Value::Int(self.frame.pc as i64));
+                self.frame.pc = *target as usize;
             }
-            Op::Return { ret } => match &self.regs[*ret as usize] {
-                Reg::Value(Value::Int(address)) => self.pc = *address as usize,
+            Op::Return { ret } => match &self.frame.regs[*ret as usize] {
+                Reg::Value(Value::Int(address)) => self.frame.pc = *address as usize,
                 _ => return Err(Error::internal("Return without a Gosub")),
             },
             Op::ResultRow { start, count } => {
                 let mut row = Vec::with_capacity(*count as usize);
                 for idx in 0..*count {
-                    row.push(self.regs[(*start + idx) as usize].to_value());
+                    row.push(self.frame.regs[(*start + idx) as usize].to_value());
                 }
-                self.results.push(row);
+                self.frame.results.push(row);
+                if self.pause_on_row {
+                    self.end = 0;
+                }
             }
             Op::Halt => {
-                self.pc = self.program.ops.len();
+                self.frame.pc = self.program.ops.len();
             }
             Op::CollectOpen { cursor } => {
-                self.cursors[*cursor as usize] = Cursor::Rows {
+                self.frame.cursors[*cursor as usize] = Cursor::Rows {
                     rows: Vec::new(),
                     pos: 0,
                 };
@@ -1826,16 +1957,20 @@ impl<'a> Executor<'a> {
                 count,
             } => {
                 let row: Vec<Reg> = (0..*count)
-                    .map(|idx| self.regs[(*start + idx) as usize].clone())
+                    .map(|idx| self.frame.regs[(*start + idx) as usize].clone())
                     .collect();
-                match &mut self.cursors[*cursor as usize] {
+                match &mut self.frame.cursors[*cursor as usize] {
                     Cursor::Rows { rows, .. } => rows.push(row),
                     _ => return Err(Error::internal("CollectRow on a non-row cursor")),
                 }
             }
             Op::BatchCommit { rows } => {
-                self.batch_rows += 1;
-                if self.batch_rows.is_multiple_of(u64::from((*rows).max(1))) {
+                self.frame.batch_rows += 1;
+                if self
+                    .frame
+                    .batch_rows
+                    .is_multiple_of(u64::from((*rows).max(1)))
+                {
                     let data_version = self.db.data_version();
                     self.db.commit()?;
                     self.db.begin_write()?;
@@ -1852,7 +1987,7 @@ impl<'a> Executor<'a> {
                 }
             }
             Op::AggregateOpen { cursor } => {
-                self.cursors[*cursor as usize] = Cursor::Aggregate {
+                self.frame.cursors[*cursor as usize] = Cursor::Aggregate {
                     groups: BTreeMap::new(),
                 };
             }
@@ -1864,11 +1999,11 @@ impl<'a> Executor<'a> {
             } => {
                 let start = *start as usize;
                 let split = start + *groups as usize;
-                let Cursor::Aggregate { groups: table } = &mut self.cursors[*cursor as usize]
+                let Cursor::Aggregate { groups: table } = &mut self.frame.cursors[*cursor as usize]
                 else {
                     return Err(Error::internal("AggregateStep on a non-aggregate cursor"));
                 };
-                let key = &self.regs[start..split];
+                let key = &self.frame.regs[start..split];
                 let states = match table.get_mut(key) {
                     Some(states) => states,
                     None => table
@@ -1878,7 +2013,7 @@ impl<'a> Executor<'a> {
                 let mut offset = split;
                 for (state, spec) in states.iter_mut().zip(aggs) {
                     let args = spec.args as usize;
-                    state.step(spec, &self.regs[offset..offset + args])?;
+                    state.step(spec, &self.frame.regs[offset..offset + args])?;
                     offset += args;
                 }
             }
@@ -1887,7 +2022,7 @@ impl<'a> Executor<'a> {
                 groups,
                 aggs,
             } => {
-                let slot = &mut self.cursors[*cursor as usize];
+                let slot = &mut self.frame.cursors[*cursor as usize];
                 let Cursor::Aggregate { groups: table } = std::mem::replace(slot, Cursor::Empty)
                 else {
                     return Err(Error::internal("AggregateFinish on a non-aggregate cursor"));
@@ -1914,7 +2049,7 @@ impl<'a> Executor<'a> {
                 let bound = skip
                     .zip(limit)
                     .map(|(skip, limit)| skip.saturating_add(limit));
-                self.cursors[*cursor as usize] =
+                self.frame.cursors[*cursor as usize] =
                     Cursor::TopK(TopK::new(bound.unwrap_or(usize::MAX)));
             }
             Op::TopKRow {
@@ -1924,10 +2059,10 @@ impl<'a> Executor<'a> {
                 prefix,
                 ascending,
             } => {
-                let Cursor::TopK(top) = &mut self.cursors[*cursor as usize] else {
+                let Cursor::TopK(top) = &mut self.frame.cursors[*cursor as usize] else {
                     return Err(Error::internal("TopKRow on a non-bounded cursor"));
                 };
-                let row = &self.regs[*start as usize..(*start + *count) as usize];
+                let row = &self.frame.regs[*start as usize..(*start + *count) as usize];
                 top.offer(row, *prefix as usize, ascending);
             }
             Op::SorterOpen { cursor, dedup } => {
@@ -1935,7 +2070,7 @@ impl<'a> Executor<'a> {
                     vfs: Arc::clone(self.db.vfs()),
                     database: self.db.path().to_path_buf(),
                 };
-                self.cursors[*cursor as usize] =
+                self.frame.cursors[*cursor as usize] =
                     Cursor::Sorter(Sorter::new(target, self.db.sort_memory(), *dedup));
             }
             Op::SorterRow {
@@ -1945,10 +2080,10 @@ impl<'a> Executor<'a> {
                 prefix,
                 ascending,
             } => {
-                let Cursor::Sorter(sorter) = &mut self.cursors[*cursor as usize] else {
+                let Cursor::Sorter(sorter) = &mut self.frame.cursors[*cursor as usize] else {
                     return Err(Error::internal("SorterRow on a non-sort cursor"));
                 };
-                let row = &self.regs[*start as usize..(*start + *count) as usize];
+                let row = &self.frame.regs[*start as usize..(*start + *count) as usize];
                 sorter.push(row, *prefix as usize, ascending)?;
             }
             Op::SortRows {
@@ -1997,15 +2132,15 @@ impl<'a> Executor<'a> {
             Op::CtxHasRows { cursor, dest } => {
                 let (rows, _) = self.rows_mut(*cursor)?;
                 let has_rows = !rows.is_empty();
-                self.regs[*dest as usize] = Reg::Value(Value::Bool(has_rows));
+                self.frame.regs[*dest as usize] = Reg::Value(Value::Bool(has_rows));
             }
             Op::CtxRowCount { cursor, dest } => {
                 let (rows, _) = self.rows_mut(*cursor)?;
                 let count = rows.len() as i64;
-                self.regs[*dest as usize] = Reg::Value(Value::Int(count));
+                self.frame.regs[*dest as usize] = Reg::Value(Value::Int(count));
             }
             Op::CtxToList { cursor, dest } => {
-                let values = match &self.cursors[*cursor as usize] {
+                let values = match &self.frame.cursors[*cursor as usize] {
                     Cursor::Rows { rows, .. } => rows
                         .iter()
                         .map(|row| {
@@ -2019,10 +2154,10 @@ impl<'a> Executor<'a> {
                         .collect::<Result<Vec<Value>>>()?,
                     _ => return Err(Error::internal("CtxToList on a non-row cursor")),
                 };
-                self.regs[*dest as usize] = Reg::Value(Value::List(values.into()));
+                self.frame.regs[*dest as usize] = Reg::Value(Value::List(values.into()));
             }
             Op::CtxRewind { cursor, target } => {
-                let empty = match &mut self.cursors[*cursor as usize] {
+                let empty = match &mut self.frame.cursors[*cursor as usize] {
                     Cursor::Rows { rows, pos } => {
                         *pos = 0;
                         rows.is_empty()
@@ -2032,11 +2167,11 @@ impl<'a> Executor<'a> {
                     _ => return Err(Error::internal("CtxRewind on a non-row cursor")),
                 };
                 if empty {
-                    self.pc = *target as usize;
+                    self.frame.pc = *target as usize;
                 }
             }
             Op::CtxNext { cursor, target } => {
-                let exhausted = match &mut self.cursors[*cursor as usize] {
+                let exhausted = match &mut self.frame.cursors[*cursor as usize] {
                     Cursor::Rows { rows, pos } => {
                         *pos += 1;
                         *pos >= rows.len()
@@ -2045,7 +2180,7 @@ impl<'a> Executor<'a> {
                     _ => return Err(Error::internal("CtxNext on a non-row cursor")),
                 };
                 if exhausted {
-                    self.pc = *target as usize;
+                    self.frame.pc = *target as usize;
                 }
             }
             Op::CtxData {
@@ -2053,7 +2188,7 @@ impl<'a> Executor<'a> {
                 start,
                 count,
             } => {
-                let row = match &self.cursors[*cursor as usize] {
+                let row = match &self.frame.cursors[*cursor as usize] {
                     Cursor::Rows { rows, pos } => rows
                         .get(*pos)
                         .ok_or_else(|| Error::internal("CtxData on exhausted cursor"))?,
@@ -2066,7 +2201,7 @@ impl<'a> Executor<'a> {
                     .get(..*count as usize)
                     .ok_or_else(|| Error::internal("row shorter than window"))?;
                 let start = *start as usize;
-                self.regs[start..start + values.len()].clone_from_slice(values);
+                self.frame.regs[start..start + values.len()].clone_from_slice(values);
             }
             Op::CtxStore {
                 cursor,
@@ -2074,9 +2209,9 @@ impl<'a> Executor<'a> {
                 count,
             } => {
                 let row: Vec<Reg> = (0..*count)
-                    .map(|idx| self.regs[(*start + idx) as usize].clone())
+                    .map(|idx| self.frame.regs[(*start + idx) as usize].clone())
                     .collect();
-                match &mut self.cursors[*cursor as usize] {
+                match &mut self.frame.cursors[*cursor as usize] {
                     Cursor::Rows { rows, pos } => match rows.get_mut(*pos) {
                         Some(slot) => *slot = row,
                         None => {
@@ -2098,7 +2233,7 @@ impl<'a> Executor<'a> {
             } => {
                 let types = self.resolve_types(types, *any_type)?;
                 // Expanding from a null binding matches nothing.
-                let expansion = match (&types, &self.regs[*src as usize]) {
+                let expansion = match (&types, &self.frame.regs[*src as usize]) {
                     (Some(types), _) if types.is_empty() => None,
                     (_, Reg::Value(Value::Null)) => None,
                     _ => {
@@ -2118,7 +2253,7 @@ impl<'a> Executor<'a> {
                         )))
                     }
                 };
-                self.cursors[*cursor as usize] = match expansion {
+                self.frame.cursors[*cursor as usize] = match expansion {
                     Some(expansion) => Cursor::VarExpand(expansion),
                     None => Cursor::Trails {
                         items: Vec::new(),
@@ -2136,7 +2271,7 @@ impl<'a> Executor<'a> {
                     .map(|reg| self.reg_value(*reg))
                     .collect::<Result<_>>()?;
                 let rows = self.procedure_rows(&name, &values)?;
-                self.cursors[*cursor as usize] = Cursor::Rows { rows, pos: 0 };
+                self.frame.cursors[*cursor as usize] = Cursor::Rows { rows, pos: 0 };
             }
             Op::LoadCsvOpen {
                 cursor,
@@ -2152,7 +2287,7 @@ impl<'a> Executor<'a> {
                     )));
                 };
                 let rows = load_csv_rows(&path, *with_headers, *terminator)?;
-                self.cursors[*cursor as usize] = Cursor::Rows { rows, pos: 0 };
+                self.frame.cursors[*cursor as usize] = Cursor::Rows { rows, pos: 0 };
             }
             Op::ShortestOpen {
                 cursor,
@@ -2175,7 +2310,7 @@ impl<'a> Executor<'a> {
                     },
                     None => Some(None),
                 };
-                let items = match (&types, &self.regs[*src as usize], target) {
+                let items = match (&types, &self.frame.regs[*src as usize], target) {
                     (Some(types), _, _) if types.is_empty() => Vec::new(),
                     (_, Reg::Value(Value::Null), _) => Vec::new(),
                     (_, _, None) => Vec::new(),
@@ -2199,7 +2334,7 @@ impl<'a> Executor<'a> {
                         )?
                     }
                 };
-                self.cursors[*cursor as usize] = Cursor::Trails { items, pos: 0 };
+                self.frame.cursors[*cursor as usize] = Cursor::Trails { items, pos: 0 };
             }
             Op::VarExpandNext {
                 cursor,
@@ -2209,7 +2344,7 @@ impl<'a> Executor<'a> {
                 reverse,
                 target,
             } => {
-                let slot = &mut self.cursors[*cursor as usize];
+                let slot = &mut self.frame.cursors[*cursor as usize];
                 let next = match slot {
                     Cursor::Trails { items, pos } => {
                         let next = items.get(*pos).map(|trail| {
@@ -2228,11 +2363,11 @@ impl<'a> Executor<'a> {
                 };
                 match next {
                     Some((edge_list, node_list, end)) => {
-                        self.regs[*edges as usize] = Reg::Value(edge_list);
-                        self.regs[*nodes as usize] = Reg::Value(node_list);
-                        self.regs[*node as usize] = Reg::Node(end);
+                        self.frame.regs[*edges as usize] = Reg::Value(edge_list);
+                        self.frame.regs[*nodes as usize] = Reg::Value(node_list);
+                        self.frame.regs[*node as usize] = Reg::Node(end);
                     }
-                    None => self.pc = *target as usize,
+                    None => self.frame.pc = *target as usize,
                 }
             }
             Op::BuildPath { dest, elements } => {
@@ -2268,23 +2403,25 @@ impl<'a> Executor<'a> {
                         }
                     }
                 }
-                self.regs[*dest as usize] = Reg::Value(Value::List(items.into()));
+                self.frame.regs[*dest as usize] = Reg::Value(Value::List(items.into()));
             }
             Op::ListPush { cursor, value } => {
                 let value = self.reg_value(*value)?;
                 check_nesting(&value)?;
-                match &mut self.cursors[*cursor as usize] {
+                match &mut self.frame.cursors[*cursor as usize] {
                     Cursor::List(items) => items.push(value),
                     slot => *slot = Cursor::List(vec![value]),
                 }
             }
             Op::ListFinish { cursor, dest } => {
-                let items =
-                    match std::mem::replace(&mut self.cursors[*cursor as usize], Cursor::Empty) {
-                        Cursor::List(items) => items,
-                        _ => Vec::new(),
-                    };
-                self.regs[*dest as usize] = Reg::Value(Value::List(items.into()));
+                let items = match std::mem::replace(
+                    &mut self.frame.cursors[*cursor as usize],
+                    Cursor::Empty,
+                ) {
+                    Cursor::List(items) => items,
+                    _ => Vec::new(),
+                };
+                self.frame.regs[*dest as usize] = Reg::Value(Value::List(items.into()));
             }
             Op::UnwindInit { cursor, list } => {
                 let value = self.reg_value(*list)?;
@@ -2298,14 +2435,27 @@ impl<'a> Executor<'a> {
                         )));
                     }
                 };
-                self.cursors[*cursor as usize] = Cursor::Unwind { items, pos: 0 };
+                self.frame.cursors[*cursor as usize] = Cursor::Unwind { items, pos: 0 };
+            }
+            Op::UnwindRange { cursor, args } => {
+                let values = args
+                    .iter()
+                    .map(|reg| self.reg_value(*reg))
+                    .collect::<Result<Vec<Value>>>()?;
+                // `UNWIND null` produces no rows, as does a null bound.
+                let spec = range_spec(&values)?.unwrap_or(RangeSpec {
+                    next: 0,
+                    step: 1,
+                    remaining: 0,
+                });
+                self.frame.cursors[*cursor as usize] = Cursor::Range(spec);
             }
             Op::UnwindNext {
                 cursor,
                 dest,
                 target,
             } => {
-                let item = match &mut self.cursors[*cursor as usize] {
+                let item = match &mut self.frame.cursors[*cursor as usize] {
                     Cursor::Unwind { items, pos } => {
                         if *pos >= items.len() {
                             None
@@ -2315,11 +2465,12 @@ impl<'a> Executor<'a> {
                             Some(item)
                         }
                     }
+                    Cursor::Range(spec) => spec.next_value().map(Value::Int),
                     _ => return Err(Error::internal("UnwindNext on a non-unwind cursor")),
                 };
                 match item {
-                    Some(item) => self.regs[*dest as usize] = Reg::Value(item),
-                    None => self.pc = *target as usize,
+                    Some(item) => self.frame.regs[*dest as usize] = Reg::Value(item),
+                    None => self.frame.pc = *target as usize,
                 }
             }
             Op::CreateNode {
@@ -2330,7 +2481,7 @@ impl<'a> Executor<'a> {
                 let label_ids = self.resolve_labels(*labels)?;
                 let props = self.resolve_props(*props)?;
                 let id = self.db.create_node(&label_ids, props)?;
-                self.regs[*dest as usize] = Reg::Node(id);
+                self.frame.regs[*dest as usize] = Reg::Node(id);
             }
             Op::CreateEdge {
                 edge_type,
@@ -2354,7 +2505,7 @@ impl<'a> Executor<'a> {
                 let id = self
                     .db
                     .create_edge_unchecked(type_id, src_id, dst_id, props)?;
-                self.regs[*dest as usize] = Reg::Edge(id);
+                self.frame.regs[*dest as usize] = Reg::Edge(id);
             }
             Op::CheckMergeProps { props } => {
                 let props = self.resolve_props(*props)?;
@@ -2391,7 +2542,7 @@ impl<'a> Executor<'a> {
                 add,
             } => {
                 // Setting labels on a null binding is a no-op.
-                if !matches!(self.regs[*target as usize], Reg::Value(Value::Null)) {
+                if !matches!(self.frame.regs[*target as usize], Reg::Value(Value::Null)) {
                     let id = self.reg_node(*target)?;
                     let label_ids = self.resolve_labels(*labels)?;
                     if *add {
@@ -2423,7 +2574,7 @@ impl<'a> Executor<'a> {
             Op::MergeProperties { target, props } => {
                 // Merging into a null binding is a no-op. Entries with a null
                 // value remove the property, like `SET n.key = null`.
-                if !matches!(self.regs[*target as usize], Reg::Value(Value::Null)) {
+                if !matches!(self.frame.regs[*target as usize], Reg::Value(Value::Null)) {
                     let entries = self.set_source_props(*props)?;
                     match self.reg_value(*target)? {
                         Value::Node(id) => {
@@ -2470,14 +2621,15 @@ impl<'a> Executor<'a> {
     }
 
     fn reg_value(&self, reg: u32) -> Result<Value> {
-        self.regs
+        self.frame
+            .regs
             .get(reg as usize)
             .map(|reg| reg.to_value())
             .ok_or_else(|| Error::internal("register index out of range"))
     }
 
     fn reg_node(&self, reg: u32) -> Result<u64> {
-        match self.regs.get(reg as usize) {
+        match self.frame.regs.get(reg as usize) {
             Some(Reg::Node(id)) => Ok(*id),
             // Entities that travelled through a list (collect/UNWIND) lose
             // their bound-register form and arrive as plain values.
@@ -2491,7 +2643,7 @@ impl<'a> Executor<'a> {
     }
 
     fn reg_text(&self, reg: u32) -> Result<String> {
-        match self.regs.get(reg as usize) {
+        match self.frame.regs.get(reg as usize) {
             Some(Reg::Value(Value::Text(text))) => Ok(text.to_string()),
             _ => Err(Error::type_error("expected a string")),
         }
@@ -2513,7 +2665,7 @@ impl<'a> Executor<'a> {
     }
 
     fn column_value(&mut self, target: u32, key: u32) -> Result<Value> {
-        match self.regs[target as usize].clone() {
+        match self.frame.regs[target as usize].clone() {
             // Property access on a null binding (an optional match that
             // missed) is null, not an error.
             Reg::Value(Value::Null) => Ok(Value::Null),
@@ -2559,7 +2711,7 @@ impl<'a> Executor<'a> {
     /// Resolve a label name constant to its id, caching successes only so
     /// labels created by the same statement are still found.
     fn resolve_label(&mut self, name: u32) -> Result<Option<u32>> {
-        match self.label_ids.get(name as usize).copied() {
+        match self.frame.label_ids.get(name as usize).copied() {
             Some(Some(id)) => Ok(Some(id)),
             Some(None) => {
                 let Value::Text(label) = &self.program.constants[name as usize] else {
@@ -2567,7 +2719,7 @@ impl<'a> Executor<'a> {
                 };
                 let resolved = self.db.label_id(label);
                 if resolved.is_some() {
-                    self.label_ids[name as usize] = resolved;
+                    self.frame.label_ids[name as usize] = resolved;
                 }
                 Ok(resolved)
             }
@@ -2766,7 +2918,7 @@ impl<'a> Executor<'a> {
 
     /// Finish a bounded or spilling sort cursor into a row cursor or merge.
     fn finish_sort(&mut self, cursor: u32, prefix: usize, ascending: &[bool]) -> Result<()> {
-        let slot = &mut self.cursors[cursor as usize];
+        let slot = &mut self.frame.cursors[cursor as usize];
         *slot = match std::mem::replace(slot, Cursor::Empty) {
             Cursor::TopK(top) => Cursor::Rows {
                 rows: top.finish(prefix, ascending),
@@ -2782,7 +2934,7 @@ impl<'a> Executor<'a> {
     }
 
     fn rows_mut(&mut self, cursor: u32) -> Result<(&mut Vec<Vec<Reg>>, usize)> {
-        match &mut self.cursors[cursor as usize] {
+        match &mut self.frame.cursors[cursor as usize] {
             Cursor::Rows { rows, pos } => Ok((rows, *pos)),
             _ => Err(Error::internal("operation on a non-row cursor")),
         }
@@ -3055,11 +3207,11 @@ impl<'a> Executor<'a> {
             func::HAVERSIN => float_map(args, "haversin", |value| (1.0 - value.cos()) / 2.0),
             func::PI => Ok(Value::Float(std::f64::consts::PI)),
             func::E => Ok(Value::Float(std::f64::consts::E)),
-            func::DATE => call_date(args, self.statement_time),
-            func::LOCALTIME => call_localtime(args, self.statement_time),
-            func::TIME => call_time(args, self.statement_time),
-            func::LOCAL_DATETIME => call_localdatetime(args, self.statement_time),
-            func::DATETIME => call_datetime(args, self.statement_time),
+            func::DATE => call_date(args, self.frame.statement_time),
+            func::LOCALTIME => call_localtime(args, self.frame.statement_time),
+            func::TIME => call_time(args, self.frame.statement_time),
+            func::LOCAL_DATETIME => call_localdatetime(args, self.frame.statement_time),
+            func::DATETIME => call_datetime(args, self.frame.statement_time),
             func::DURATION => call_duration(args),
             func::POINT => call_point(args),
             func::DISTANCE => call_distance(args),
@@ -5023,7 +5175,51 @@ const MAX_RANGE_ELEMENTS: i64 = 10_000_000;
 /// `range(start, end [, step])`: an inclusive arithmetic sequence of
 /// integers. A step of zero raises a range error, non-integer arguments a
 /// type error, and an inconsistent direction yields the empty list.
+/// The integers `range()` produces, generated on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RangeSpec {
+    next: i64,
+    step: i64,
+    remaining: u64,
+}
+
+impl RangeSpec {
+    /// The next integer, or `None` once the range is exhausted.
+    fn next_value(&mut self) -> Option<i64> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let value = self.next;
+        self.remaining -= 1;
+        // The last value may sit at the edge of `i64`; nothing follows it.
+        if self.remaining > 0 {
+            self.next += self.step;
+        }
+        Some(value)
+    }
+}
+
 fn call_range(args: &[Value]) -> Result<Value> {
+    let Some(mut spec) = range_spec(args)? else {
+        return Ok(Value::Null);
+    };
+    // `range_spec` caps `remaining` at `MAX_RANGE_ELEMENTS`.
+    let mut values = Vec::with_capacity(spec.remaining as usize);
+    while let Some(value) = spec.next_value() {
+        values.push(Value::Int(value));
+    }
+    Ok(Value::List(values.into()))
+}
+
+/// Validate `range()`'s arguments: `None` when the result is null,
+/// otherwise the integers it produces.
+///
+/// # Errors
+///
+/// Returns `Misuse` for non-integer bounds (the TCK classifies them as
+/// argument errors) and `Range` for a zero step or more than
+/// `MAX_RANGE_ELEMENTS` elements.
+fn range_spec(args: &[Value]) -> Result<Option<RangeSpec>> {
     let mut numbers = [0_i64; 3];
     let mut count = 0;
     for (index, number) in numbers.iter_mut().enumerate() {
@@ -5032,10 +5228,10 @@ fn call_range(args: &[Value]) -> Result<Value> {
                 *number = *value;
                 count += 1;
             }
-            Some(Value::Null) => return Ok(Value::Null),
+            Some(Value::Null) => return Ok(None),
             // A missing step defaults to 1; a missing end cannot form one.
             None if index == 2 => break,
-            None => return Ok(Value::Null),
+            None => return Ok(None),
             // The TCK classifies non-integer bounds as an argument error,
             // not a type error.
             Some(other) => {
@@ -5047,7 +5243,7 @@ fn call_range(args: &[Value]) -> Result<Value> {
         }
     }
     if count < 2 {
-        return Ok(Value::Null);
+        return Ok(None);
     }
     let [start, end, step] = if count == 2 {
         [numbers[0], numbers[1], 1]
@@ -5060,22 +5256,26 @@ fn call_range(args: &[Value]) -> Result<Value> {
             "range() step must not be zero",
         ));
     }
-    let mut values = Vec::new();
-    let mut value = start;
-    while if step > 0 { value <= end } else { value >= end } {
-        if values.len() as i64 >= MAX_RANGE_ELEMENTS {
-            return Err(Error::new(
-                crate::error::ErrorCode::Range,
-                format!("range() produces more than {MAX_RANGE_ELEMENTS} elements"),
-            ));
-        }
-        values.push(Value::Int(value));
-        match value.checked_add(step) {
-            Some(next) => value = next,
-            None => break,
-        }
+    let empty = if step > 0 { start > end } else { start < end };
+    let count = if empty {
+        0
+    } else {
+        // Both operands share a sign, so the quotient is the exact number
+        // of steps that fit; `i128` holds any `i64` difference.
+        let steps = (i128::from(end) - i128::from(start)) / i128::from(step);
+        u64::try_from(steps + 1).unwrap_or(u64::MAX)
+    };
+    if count > MAX_RANGE_ELEMENTS as u64 {
+        return Err(Error::new(
+            crate::error::ErrorCode::Range,
+            format!("range() produces more than {MAX_RANGE_ELEMENTS} elements"),
+        ));
     }
-    Ok(Value::List(values.into()))
+    Ok(Some(RangeSpec {
+        next: start,
+        step,
+        remaining: count,
+    }))
 }
 
 /// `split(original, delimiter)`: an empty delimiter splits into characters.

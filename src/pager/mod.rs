@@ -68,12 +68,20 @@ struct WriteTxn {
     /// Whether commit began writing pages to the database file; a rollback
     /// after that point must replay the journal to undo them.
     pages_written: bool,
+    /// Whether the journal's directory entry has been flushed.
+    entry_synced: bool,
 }
 
 impl WriteTxn {
     /// Write the journal header naming every record so far, then sync it.
     /// From here on the journal is hot: a crash rolls the database back.
-    fn seal(&self, page_size: usize) -> Result<()> {
+    ///
+    /// The first seal of a transaction also flushes the journal's directory
+    /// entry. The journal is created anew in every transaction, and its
+    /// records are worthless if power loss drops the file itself while the
+    /// database already holds pages of the transaction. SQLite flushes the
+    /// directory of a new journal for the same reason.
+    fn seal(&mut self, page_size: usize, vfs: &dyn Vfs, journal_path: &Path) -> Result<()> {
         let mut header_block = vec![0u8; page_size];
         journal::JournalHeader {
             page_size: page_size as u32,
@@ -83,7 +91,12 @@ impl WriteTxn {
         }
         .encode(&mut header_block);
         self.journal.write_at(&header_block, 0)?;
-        self.journal.sync_all()
+        self.journal.sync_all()?;
+        if !self.entry_synced {
+            vfs.sync_dir(journal_path)?;
+            self.entry_synced = true;
+        }
+        Ok(())
     }
 }
 
@@ -148,10 +161,15 @@ pub struct Pager {
     header_dirty: bool,
     page_size: usize,
     cache: HashMap<u32, Frame>,
-    /// Clean cached pages, least recently used first; dirty pages are pinned
-    /// until the transaction ends, so only these can be evicted.
+    /// Clean cached pages, least recently used first; dirty pages cannot be
+    /// evicted, only spilled (see [`Pager::spill`]).
     clean_lru: LinkedHashSet<u32>,
     cache_capacity: usize,
+    /// Number of dirty frames in `cache`.
+    dirty_count: usize,
+    /// Dirty frames a transaction may accumulate before they are spilled to
+    /// the database file.
+    spill_threshold: usize,
     writable: bool,
     txn: Option<WriteTxn>,
     lock: LockState,
@@ -189,6 +207,8 @@ impl Pager {
         write_page_checksum(&mut page_one);
         file.write_at(&page_one, 0)?;
         file.sync_all()?;
+        // Without this the new file itself could vanish at power loss.
+        vfs.sync_dir(path)?;
         let mut pager = Self {
             vfs,
             file,
@@ -201,6 +221,8 @@ impl Pager {
             cache: HashMap::new(),
             clean_lru: LinkedHashSet::new(),
             cache_capacity: DEFAULT_CACHE_PAGES,
+            dirty_count: 0,
+            spill_threshold: DEFAULT_CACHE_PAGES,
             writable: true,
             txn: None,
             lock: LockState::None,
@@ -264,6 +286,8 @@ impl Pager {
             cache: HashMap::new(),
             clean_lru: LinkedHashSet::new(),
             cache_capacity: DEFAULT_CACHE_PAGES,
+            dirty_count: 0,
+            spill_threshold: DEFAULT_CACHE_PAGES,
             writable: mode.is_writable(),
             txn: None,
             lock: LockState::None,
@@ -363,6 +387,11 @@ impl Pager {
         &self.path
     }
 
+    /// Whether the file was opened for writing.
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
+
     /// Page size in bytes.
     pub fn page_size(&self) -> usize {
         self.page_size
@@ -425,6 +454,30 @@ impl Pager {
         busy::retry_busy(self.busy_timeout, || self.file.lock(level))
     }
 
+    /// Configure how many dirty pages a write transaction keeps in memory
+    /// before writing them to the database file early (SQLite's
+    /// `cache_spill`). Lower values bound a large transaction's memory at
+    /// the cost of more journal syncs.
+    ///
+    /// # Arguments
+    ///
+    /// * `pages` - Dirty pages allowed in memory; 0 counts as 1
+    pub fn set_spill_threshold(&mut self, pages: usize) {
+        self.spill_threshold = pages.max(1);
+    }
+
+    /// Whether the open write transaction has written pages to the
+    /// database file.
+    #[cfg(test)]
+    pub(crate) fn spilled(&self) -> bool {
+        self.txn.as_ref().is_some_and(|txn| txn.pages_written)
+    }
+
+    /// Page cache capacity in pages.
+    pub fn cache_capacity(&self) -> usize {
+        self.cache_capacity
+    }
+
     /// Configure the page cache capacity in pages.
     pub fn set_cache_capacity(&mut self, pages: usize) {
         self.cache_capacity = pages.max(8);
@@ -442,12 +495,19 @@ impl Pager {
             LockState::None => {
                 self.lock_file(LockLevel::Shared)?;
                 self.lock = LockState::Shared;
-                self.ensure_no_hot_journal()?;
-                self.refresh_if_changed()?;
+                let refreshed = self
+                    .ensure_no_hot_journal()
+                    .and_then(|()| self.refresh_if_changed());
+                if refreshed.is_err() && self.lock == LockState::Shared {
+                    // A lock left held would read as a read in progress, and
+                    // the next call would skip the refresh that just failed.
+                    let _ = self.file.unlock(LockLevel::Shared);
+                    self.lock = LockState::None;
+                }
+                refreshed
             }
-            LockState::Shared | LockState::Exclusive => {}
+            LockState::Shared | LockState::Exclusive => Ok(()),
         }
-        Ok(())
     }
 
     /// Recover a hot journal before reading. Assumes the shared lock is held
@@ -525,6 +585,7 @@ impl Pager {
         self.content_epoch = self.content_epoch.wrapping_add(1);
         self.cache.clear();
         self.clean_lru.clear();
+        self.dirty_count = 0;
         self.header_dirty = false;
         let mut page_one = vec![0u8; self.page_size];
         self.file.read_at(&mut page_one, 0)?;
@@ -626,6 +687,40 @@ impl Pager {
     /// is not a database, and I/O errors. On error the file is rolled back;
     /// if even that fails, its hot journal rolls it back at the next open.
     pub fn overwrite_from(&mut self, image: &dyn File, progress: &ProgressBar) -> Result<()> {
+        self.overwrite(image, None, progress)
+    }
+
+    /// [`Self::overwrite_from`] for an image derived from this file as it
+    /// was at `data_version` (see [`Self::data_version`]), such as a
+    /// compacted copy: replacing the file after another connection committed
+    /// would discard that commit.
+    ///
+    /// # Arguments
+    ///
+    /// * `image` - A complete database file with this file's page size
+    /// * `data_version` - This pager's data version when `image` was read
+    /// * `progress` - As for [`Self::overwrite_from`]
+    ///
+    /// # Errors
+    ///
+    /// Returns `Busy`, leaving the file unchanged, when another connection
+    /// committed since `data_version`, and the errors of
+    /// [`Self::overwrite_from`].
+    pub fn overwrite_from_unchanged(
+        &mut self,
+        image: &dyn File,
+        data_version: u64,
+        progress: &ProgressBar,
+    ) -> Result<()> {
+        self.overwrite(image, Some(data_version), progress)
+    }
+
+    fn overwrite(
+        &mut self,
+        image: &dyn File,
+        unchanged_since: Option<u64>,
+        progress: &ProgressBar,
+    ) -> Result<()> {
         let mut header_bytes = vec![0u8; DB_HEADER_END];
         image.read_at(&mut header_bytes, 0)?;
         let image_header = DatabaseHeader::parse(&header_bytes)?;
@@ -639,6 +734,14 @@ impl Pager {
             )));
         }
         self.begin_write()?;
+        // Taking the exclusive lock caught up with other connections' commits.
+        if unchanged_since.is_some_and(|version| version != self.data_version) {
+            let _ = self.finish_txn(false);
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "another connection changed the database while it was being copied; try again",
+            ));
+        }
         match self.overwrite_pages(image, image_header, progress) {
             Ok(()) => self.finish_txn(true),
             Err(err) => {
@@ -659,6 +762,7 @@ impl Pager {
     ) -> Result<()> {
         let page_size = self.page_size;
         let old_counter = self.header.change_counter;
+        let old_generation = self.header.schema_generation;
         let (old_count, new_count) = (self.header.page_count, header.page_count);
         progress.set_length(old_count + new_count);
         // Separate fields, so borrowing the file and the transaction at once
@@ -679,13 +783,19 @@ impl Pager {
             progress.inc((chunk.len() / page_size) as u64);
             Ok(())
         })?;
-        txn.seal(page_size)?;
+        txn.seal(page_size, &*self.vfs, &self.journal_path)?;
         txn.pages_written = true;
         // Any value other than the cached ones makes readers drop their
         // caches; keeping the image's own when it is already newer leaves an
         // otherwise untouched copy byte-identical to its source.
         if header.change_counter <= old_counter {
             header.change_counter = old_counter.wrapping_add(1);
+        }
+        // Connections reload their catalog only when the schema generation
+        // moves, and the image's catalog (index roots included) may differ
+        // from this file's even where the generations match.
+        if header.schema_generation <= old_generation {
+            header.schema_generation = old_generation.wrapping_add(1);
         }
         for_each_chunk(image, page_size, new_count, |first, chunk| {
             if first == 1 {
@@ -747,6 +857,18 @@ impl Pager {
             }
             LockState::Exclusive => {}
         }
+        let started = self.open_write_txn();
+        if started.is_err() {
+            // Whatever failed, the lock must not outlive the attempt.
+            let _ = self.file.unlock(LockLevel::Exclusive);
+            self.lock = LockState::None;
+        }
+        started
+    }
+
+    /// Catch up with the file and open the journal of a new transaction.
+    /// Expects the exclusive lock.
+    fn open_write_txn(&mut self) -> Result<()> {
         // A crashed writer may have left a hot journal; replay it before we
         // build on top of a partially committed state. Otherwise, pick up
         // commits made by other connections.
@@ -759,19 +881,8 @@ impl Pager {
         } else {
             self.refresh_if_changed()?;
         }
-        let journal = match self.vfs.open(&self.journal_path, OpenMode::Create) {
-            Ok(file) => file,
-            Err(err) => {
-                let _ = self.file.unlock(LockLevel::Exclusive);
-                self.lock = LockState::None;
-                return Err(err);
-            }
-        };
-        if let Err(err) = journal.set_len(0) {
-            let _ = self.file.unlock(LockLevel::Exclusive);
-            self.lock = LockState::None;
-            return Err(err);
-        }
+        let journal = self.vfs.open(&self.journal_path, OpenMode::Create)?;
+        journal.set_len(0)?;
         // Any value distinct from the previous journal's will do; a seeded
         // generator avoids an entropy system call per transaction.
         let salt = fastrand::u64(..);
@@ -783,6 +894,7 @@ impl Pager {
             journal_offset: self.page_size as u64,
             record_count: 0,
             pages_written: false,
+            entry_synced: false,
         });
         Ok(())
     }
@@ -792,7 +904,8 @@ impl Pager {
         if self.txn.is_none() {
             return Err(Error::misuse("no write transaction to commit"));
         }
-        let any_dirty = self.header_dirty || self.cache.values().any(|frame| frame.dirty);
+        let spilled = self.txn.as_ref().is_some_and(|txn| txn.pages_written);
+        let any_dirty = self.header_dirty || spilled || self.dirty_count > 0;
         if !any_dirty {
             return self.finish_txn(true);
         }
@@ -805,7 +918,7 @@ impl Pager {
             write_header_page(data, &header)?;
         }
         let txn = self.txn.as_mut().expect("txn present");
-        txn.seal(self.page_size)?;
+        txn.seal(self.page_size, &*self.vfs, &self.journal_path)?;
         let dirty_pages: Vec<u32> = {
             let mut pages: Vec<u32> = self
                 .cache
@@ -869,6 +982,13 @@ impl Pager {
                     self.clean_lru.insert(*page_no);
                 }
             }
+        } else if txn.pages_written {
+            // Spilled frames are clean but hold the transaction's contents,
+            // which the replay just undid on disk: drop every frame.
+            self.header = txn.header_snapshot;
+            self.cache.clear();
+            self.clean_lru.clear();
+            self.header_dirty = false;
         } else {
             // A rollback, or a commit whose journal cleanup failed: forget
             // the transaction's pages so later reads come from the file.
@@ -876,6 +996,7 @@ impl Pager {
             self.cache.retain(|_, frame| !frame.dirty);
             self.header_dirty = false;
         }
+        self.dirty_count = 0;
         self.evict_if_needed(None);
         // Release the writer slot and file lock even when cleanup failed.
         self.release_writer_claim();
@@ -905,15 +1026,21 @@ impl Pager {
     /// Fetch a page for mutation. Requires an active write transaction and
     /// journals the original image on first touch.
     pub fn page_mut(&mut self, page_no: u32) -> Result<&mut [u8]> {
+        if self.txn.is_none() {
+            return Err(Error::misuse("page_mut called outside a write transaction"));
+        }
         self.fetch(page_no)?;
+        if !self.cache[&page_no].dirty && self.dirty_count >= self.spill_threshold {
+            self.spill(Some(page_no))?;
+        }
         self.content_epoch = self.content_epoch.wrapping_add(1);
-        let txn = self
-            .txn
-            .as_mut()
-            .ok_or_else(|| Error::misuse("page_mut called outside a write transaction"))?;
+        let txn = self.txn.as_mut().expect("checked above");
         let frame = self.cache.get_mut(&page_no).expect("fetched");
         if !frame.dirty {
-            if !txn.journaled.contains(&page_no) {
+            // Pages appended by this transaction need no journal record:
+            // rolling back restores the old page count, which drops them.
+            let appended = u64::from(page_no) > txn.header_snapshot.page_count;
+            if !appended && !txn.journaled.contains(&page_no) {
                 let written = journal::write_record(
                     txn.journal.as_ref(),
                     page_no,
@@ -926,9 +1053,43 @@ impl Pager {
             }
             frame.dirty = true;
             frame.generation += 1;
+            self.dirty_count += 1;
             self.clean_lru.remove(&page_no);
         }
         Ok(&mut frame.data)
+    }
+
+    /// Write every dirty page to the database file mid-transaction, so a
+    /// transaction of any size fits in [`Pager::set_spill_threshold`]
+    /// pages of memory (SQLite's cache spill). The journal is sealed and synced first, covering the
+    /// original of every page about to be overwritten; a crash or rollback
+    /// from here on replays it. The spilled frames stay cached, now clean,
+    /// and are evicted like any other clean frame, except `keep`.
+    fn spill(&mut self, keep: Option<u32>) -> Result<()> {
+        let txn = self
+            .txn
+            .as_mut()
+            .expect("spill runs inside a write transaction");
+        txn.seal(self.page_size, &*self.vfs, &self.journal_path)?;
+        txn.pages_written = true;
+        let mut dirty_pages: Vec<u32> = self
+            .cache
+            .iter()
+            .filter(|(_, frame)| frame.dirty)
+            .map(|(page_no, _)| *page_no)
+            .collect();
+        dirty_pages.sort_unstable();
+        for page_no in &dirty_pages {
+            let frame = self.cache.get_mut(page_no).expect("dirty page in cache");
+            write_page_checksum(&mut frame.data);
+            let offset = (u64::from(*page_no) - 1) * self.page_size as u64;
+            self.file.write_at(&frame.data, offset)?;
+            frame.dirty = false;
+            self.dirty_count -= 1;
+            self.clean_lru.insert(*page_no);
+        }
+        self.evict_if_needed(keep);
+        Ok(())
     }
 
     fn fetch(&mut self, page_no: u32) -> Result<()> {
@@ -1006,6 +1167,9 @@ impl Pager {
             .checked_add(1)
             .filter(|count| *count <= u32::MAX as u64)
             .ok_or_else(|| Error::new(ErrorCode::Range, "database reached maximum size"))?;
+        if self.dirty_count >= self.spill_threshold {
+            self.spill(None)?;
+        }
         self.header.page_count = next;
         self.content_epoch = self.content_epoch.wrapping_add(1);
         let page_no = next as u32;
@@ -1017,6 +1181,7 @@ impl Pager {
                 generation: 1,
             },
         );
+        self.dirty_count += 1;
         self.evict_if_needed(Some(page_no));
         Ok(page_no)
     }
@@ -2110,6 +2275,66 @@ mod tests {
         }
     }
 
+    fn commit_new_page(pager: &mut Pager) {
+        pager.begin_write().expect("begin");
+        let page = pager.alloc_page().expect("alloc");
+        init_page(pager, page, PageType::TableLeaf).expect("init");
+        pager.commit().expect("commit");
+    }
+
+    /// Fail each I/O operation of `begin` in turn while the pager must catch
+    /// up with another connection's commit: a failed `begin` releases its
+    /// lock, and the next one still catches up.
+    fn failed_lock_attempts_release_the_lock(
+        begin: fn(&mut Pager) -> Result<()>,
+        end: fn(&mut Pager) -> Result<()>,
+    ) {
+        let path = Path::new("begin-fault.db");
+        for fail_after in 0u64.. {
+            assert!(fail_after < 1_000, "begin never succeeded");
+            let vfs = MemVfs::new();
+            let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
+            drop(pager_with_pages(shared.clone(), path, 2));
+            let mut pager = open_with_timeout(&shared, path, Duration::ZERO);
+            let mut other = open_with_timeout(&shared, path, Duration::ZERO);
+            commit_new_page(&mut other);
+            vfs.inject_fault(FaultConfig {
+                fail_after_ops: Some(fail_after),
+                torn_write: false,
+            });
+
+            let outcome = begin(&mut pager);
+
+            vfs.clear_fault();
+            if outcome.is_err() {
+                other
+                    .begin_write()
+                    .unwrap_or_else(|err| panic!("failing at op {fail_after} kept a lock: {err}"));
+                other.rollback().expect("rollback");
+                begin(&mut pager).expect("retry");
+            }
+            assert_eq!(
+                pager.header().page_count,
+                other.header().page_count,
+                "stale after failing at op {fail_after}"
+            );
+            end(&mut pager).expect("end");
+            if outcome.is_ok() {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_begin_read_releases_its_lock() {
+        failed_lock_attempts_release_the_lock(Pager::begin_read, Pager::end_read);
+    }
+
+    #[test]
+    fn a_failed_begin_write_releases_its_lock() {
+        failed_lock_attempts_release_the_lock(Pager::begin_write, Pager::rollback);
+    }
+
     #[test]
     fn copy_to_is_refused_inside_a_write_transaction() {
         let vfs = Arc::new(MemVfs::new());
@@ -2231,5 +2456,325 @@ mod tests {
         let err = pager.freelist_pages().expect_err("count disagrees");
         assert_eq!(err.code(), ErrorCode::Corrupt, "{err}");
         pager.rollback().expect("rollback");
+    }
+
+    /// Every page up to the header's page count reads back with a valid
+    /// checksum and its own page number.
+    fn assert_pages_readable(pager: &mut Pager) {
+        let page_count = u32::try_from(pager.header().page_count).expect("page count");
+        for page_no in 1..=page_count {
+            if let Err(err) = pager.page(page_no) {
+                panic!("page {page_no} unreadable after power loss: {err}");
+            }
+        }
+    }
+
+    /// Change page 2 and append page 3 in one transaction on a database of
+    /// one data page. Returns page 2's contents before and after.
+    fn grow_and_change(pager: &mut Pager) -> Result<(Vec<u8>, Vec<u8>)> {
+        let old = pager.page(2)?.data().to_vec();
+        pager.begin_write()?;
+        {
+            let data = pager.page_mut(2)?;
+            data[100] = 0xEE;
+            write_page_checksum(data);
+        }
+        let grown = pager.alloc_page()?;
+        init_page(pager, grown, PageType::TableLeaf)?;
+        let new = pager.page(2)?.data().to_vec();
+        Ok((old, new))
+    }
+
+    #[test]
+    fn power_loss_at_any_point_of_a_growing_commit_keeps_the_old_or_new_state() {
+        let path = Path::new("power.db");
+        let mut crash_points = 0;
+        for fail_after in 0.. {
+            let vfs = MemVfs::new();
+            let mut pager = pager_with_pages(Arc::new(vfs.clone()), path, 1);
+            vfs.track_power_loss();
+            let (old, new) = grow_and_change(&mut pager).expect("transaction");
+            vfs.inject_fault(FaultConfig {
+                fail_after_ops: Some(fail_after),
+                torn_write: true,
+            });
+            let committed = pager.commit().is_ok();
+            let finished = !vfs.fault_tripped();
+            drop(pager);
+
+            for seed in 0..24 {
+                let disk = vfs.power_loss(seed);
+                let reopened = Arc::new(MemVfs::from_store(disk.clone()));
+                let mut pager = Pager::open(reopened, path, OpenMode::ReadWrite)
+                    .unwrap_or_else(|err| panic!("op {fail_after}, seed {seed}: {err}"));
+                let page = pager.page(2).expect("page 2").data().to_vec();
+                let page_count = pager.header().page_count;
+
+                assert!(
+                    page == old || page == new,
+                    "op {fail_after}, seed {seed}: mixed page"
+                );
+                assert!(
+                    !committed || page == new,
+                    "op {fail_after}, seed {seed}: lost commit"
+                );
+                assert_eq!(page_count, if page == new { 3 } else { 2 });
+                assert_pages_readable(&mut pager);
+                let len = disk.lock().expect("store").get(path).map_or(0, Vec::len);
+                assert_eq!(len as u64, page_count * u64::from(PAGE_SIZE), "seed {seed}");
+            }
+            crash_points += 1;
+            if finished {
+                break;
+            }
+        }
+        assert!(
+            crash_points > 8,
+            "only {crash_points} crash points exercised"
+        );
+    }
+
+    #[test]
+    fn recovery_truncates_pages_appended_by_the_rolled_back_transaction() {
+        let path = Path::new("truncate.db");
+        let mut truncated = 0;
+        for fail_after in 0.. {
+            let store = new_store();
+            let vfs = MemVfs::from_store(store.clone());
+            let mut pager = pager_with_pages(Arc::new(vfs.clone()), path, 1);
+            grow_and_change(&mut pager).expect("transaction");
+            vfs.inject_fault(FaultConfig {
+                fail_after_ops: Some(fail_after),
+                torn_write: false,
+            });
+            let finished = pager.commit().is_ok();
+            // A process crash: the pager's rollback never runs.
+            std::mem::forget(pager);
+            if finished {
+                break;
+            }
+            let grown = vfs.contents(path).expect("file").len() == 3 * PAGE_SIZE as usize;
+
+            let mut reopened = Pager::open(
+                Arc::new(MemVfs::from_store(store)),
+                path,
+                OpenMode::ReadWrite,
+            )
+            .expect("reopen recovers");
+
+            // A crash after the journal was invalidated keeps the commit.
+            let page_count = reopened.header().page_count;
+            assert_pages_readable(&mut reopened);
+            let len = reopened
+                .vfs()
+                .open(path, OpenMode::ReadOnly)
+                .expect("open")
+                .size()
+                .expect("size");
+            assert_eq!(len, page_count * u64::from(PAGE_SIZE), "op {fail_after}");
+            truncated += usize::from(grown && page_count == 2);
+        }
+        assert!(truncated > 0, "no crash left an appended page behind");
+    }
+
+    #[test]
+    fn a_full_disk_fails_with_full_and_leaves_the_database_usable() {
+        let path = Path::new("full.db");
+        let mut failures = 0;
+        for spare_pages in 0..8u64 {
+            let vfs = MemVfs::new();
+            let mut pager = pager_with_pages(Arc::new(vfs.clone()), path, 1);
+            let used: u64 = vfs
+                .store()
+                .lock()
+                .expect("store")
+                .values()
+                .map(|data| data.len() as u64)
+                .sum();
+            vfs.set_quota(Some(used + spare_pages * u64::from(PAGE_SIZE)));
+
+            let outcome = grow_and_change(&mut pager).and_then(|(_, new)| {
+                pager.commit()?;
+                Ok(new)
+            });
+
+            let expected = match outcome {
+                Ok(new) => new,
+                Err(err) => {
+                    assert_eq!(err.code(), ErrorCode::Full, "{err}");
+                    if pager.in_write_txn() {
+                        pager.rollback().expect("rollback");
+                    }
+                    failures += 1;
+                    pager.page(2).expect("page").data().to_vec()
+                }
+            };
+            drop(pager);
+            vfs.set_quota(None);
+            let mut reopened =
+                Pager::open(Arc::new(vfs.clone()), path, OpenMode::ReadWrite).expect("reopen");
+            assert_eq!(reopened.page(2).expect("page").data(), expected.as_slice());
+            assert_pages_readable(&mut reopened);
+            grow_and_change(&mut reopened).expect("space freed");
+            reopened.commit().expect("commit after space freed");
+        }
+        assert!(failures > 0, "the quota never bit");
+    }
+
+    /// On a database of `base` data pages, change every data page and
+    /// append `appended` more in one transaction. Returns the expected page
+    /// count and contents of the changed pages afterwards.
+    fn change_all_and_append(
+        pager: &mut Pager,
+        base: u32,
+        appended: u32,
+    ) -> Result<(u64, Vec<Vec<u8>>)> {
+        pager.begin_write()?;
+        let mut changed = Vec::new();
+        for page_no in 2..=base + 1 {
+            let data = pager.page_mut(page_no)?;
+            data[200] = data[200].wrapping_add(1);
+            write_page_checksum(data);
+            changed.push(data.to_vec());
+            assert!(pager.dirty_count <= pager.spill_threshold);
+        }
+        for _ in 0..appended {
+            let page = pager.alloc_page()?;
+            init_page(pager, page, PageType::TableLeaf)?;
+            assert!(pager.dirty_count <= pager.spill_threshold);
+        }
+        Ok((u64::from(base + appended + 1), changed))
+    }
+
+    #[test]
+    fn spilled_transactions_commit_every_page_within_the_threshold() {
+        let store = new_store();
+        let path = Path::new("spill-commit.db");
+        let expected = {
+            let vfs = Arc::new(MemVfs::from_store(store.clone()));
+            let mut pager = pager_with_pages(vfs, path, 20);
+            pager.set_spill_threshold(8);
+            let (page_count, changed) =
+                change_all_and_append(&mut pager, 20, 40).expect("transaction");
+            assert!(pager.txn.as_ref().expect("txn").pages_written, "spilled");
+            pager.commit().expect("commit");
+            assert_eq!(pager.header().page_count, page_count);
+            changed
+        };
+
+        let mut reopened = Pager::open(
+            Arc::new(MemVfs::from_store(store)),
+            path,
+            OpenMode::ReadWrite,
+        )
+        .expect("reopen");
+
+        assert_eq!(reopened.header().page_count, 61);
+        assert_pages_readable(&mut reopened);
+        for (page_no, data) in (2..).zip(&expected) {
+            assert_eq!(
+                reopened.page(page_no).expect("page").data(),
+                data.as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn rolling_back_a_spilled_transaction_restores_pages_and_length() {
+        let vfs = MemVfs::new();
+        let path = Path::new("spill-rollback.db");
+        let mut pager = pager_with_pages(Arc::new(vfs.clone()), path, 20);
+        let before: Vec<Vec<u8>> = (2..=21)
+            .map(|page_no| pager.page(page_no).expect("page").data().to_vec())
+            .collect();
+        pager.set_spill_threshold(8);
+        change_all_and_append(&mut pager, 20, 40).expect("transaction");
+
+        pager.rollback().expect("rollback");
+
+        assert_eq!(pager.header().page_count, 21);
+        assert_eq!(pager.dirty_count, 0);
+        for (page_no, data) in (2..).zip(&before) {
+            assert_eq!(pager.page(page_no).expect("page").data(), data.as_slice());
+        }
+        assert_eq!(
+            vfs.contents(path).expect("file").len(),
+            21 * PAGE_SIZE as usize,
+            "appended pages truncated"
+        );
+        assert!(!vfs.exists(&journal_path(path)).expect("exists"));
+    }
+
+    #[test]
+    fn power_loss_while_spilling_keeps_the_old_or_new_state() {
+        let path = Path::new("spill-power.db");
+        let mut crash_points = 0;
+        for fail_after in (0..).step_by(2) {
+            let vfs = MemVfs::new();
+            let mut pager = pager_with_pages(Arc::new(vfs.clone()), path, 12);
+            let before: Vec<Vec<u8>> = (2..=13)
+                .map(|page_no| pager.page(page_no).expect("page").data().to_vec())
+                .collect();
+            let after: Vec<Vec<u8>> = before
+                .iter()
+                .map(|page| {
+                    let mut page = page.clone();
+                    page[200] = page[200].wrapping_add(1);
+                    write_page_checksum(&mut page);
+                    page
+                })
+                .collect();
+            pager.set_spill_threshold(8);
+            vfs.track_power_loss();
+            vfs.inject_fault(FaultConfig {
+                fail_after_ops: Some(fail_after),
+                torn_write: true,
+            });
+            let outcome = change_all_and_append(&mut pager, 12, 24).and_then(|(count, changed)| {
+                pager.commit()?;
+                Ok((count, changed))
+            });
+            let finished = !vfs.fault_tripped();
+            let committed = outcome.as_ref().ok().cloned();
+            std::mem::forget(pager);
+
+            for seed in 0..12 {
+                let disk = vfs.power_loss(seed);
+                let mut reopened = Pager::open(
+                    Arc::new(MemVfs::from_store(disk.clone())),
+                    path,
+                    OpenMode::ReadWrite,
+                )
+                .unwrap_or_else(|err| panic!("op {fail_after}, seed {seed}: {err}"));
+                let page_count = reopened.header().page_count;
+                let pages: Vec<Vec<u8>> = (2..=13)
+                    .map(|page_no| reopened.page(page_no).expect("page").data().to_vec())
+                    .collect();
+
+                match (&committed, page_count) {
+                    (_, 13) => assert!(
+                        committed.is_none() && pages == before,
+                        "op {fail_after}: mixed"
+                    ),
+                    (Some((count, changed)), _) => {
+                        assert_eq!(page_count, *count);
+                        assert_eq!(&pages, changed);
+                    }
+                    (None, 37) => assert_eq!(pages, after, "op {fail_after}: mixed"),
+                    (None, other) => panic!("op {fail_after}, seed {seed}: page count {other}"),
+                }
+                assert_pages_readable(&mut reopened);
+                let len = disk.lock().expect("store").get(path).map_or(0, Vec::len);
+                assert_eq!(len as u64, page_count * u64::from(PAGE_SIZE), "seed {seed}");
+            }
+            crash_points += 1;
+            if finished {
+                break;
+            }
+        }
+        assert!(
+            crash_points > 20,
+            "only {crash_points} crash points exercised"
+        );
     }
 }

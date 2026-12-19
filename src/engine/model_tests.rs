@@ -425,6 +425,174 @@ proptest! {
         );
         verify(&mut db, schema, &recovered);
     }
+
+    /// Power cut at a random I/O operation of a commit, with unsynced
+    /// writes lost, reordered or torn and unflushed directory changes
+    /// undone, recovers to the old or the new state; a commit that returned
+    /// success is never lost.
+    #[test]
+    fn power_loss_during_commit_recovers_to_a_clean_state(
+        start in proptest::sample::select(&START_IDS[..]),
+        seed in seed_strategy(),
+        before in proptest::collection::vec(op_strategy(), 1..20),
+        during in proptest::collection::vec(op_strategy(), 1..20),
+        fail_after in 0u64..80,
+        torn in any::<bool>(),
+        outage in any::<u64>(),
+    ) {
+        let case = PowerLossCase { start, seed, before, during, fail_after, torn, outage };
+        power_loss_case(&case, false)?;
+    }
+
+    /// The same with a tiny page cache and spill threshold, so the
+    /// transaction writes pages to the database file long before it
+    /// commits, and power may fail during any statement.
+    #[test]
+    fn power_loss_while_spilling_recovers_to_a_clean_state(
+        start in proptest::sample::select(&START_IDS[..]),
+        seed in seed_strategy(),
+        before in proptest::collection::vec(op_strategy(), 1..20),
+        during in proptest::collection::vec(op_strategy(), 20..80),
+        fail_after in 0u64..200,
+        torn in any::<bool>(),
+        outage in any::<u64>(),
+    ) {
+        let case = PowerLossCase { start, seed, before, during, fail_after, torn, outage };
+        power_loss_case(&case, true)?;
+    }
+
+    /// Commits and rollbacks with a tiny page cache and spill threshold
+    /// match the reference model, so spilled pages are read back, changed
+    /// again and undone correctly.
+    #[test]
+    fn spilling_writes_match_the_reference_model(
+        start in proptest::sample::select(&START_IDS[..]),
+        seed in seed_strategy(),
+        steps in proptest::collection::vec(
+            (proptest::collection::vec(op_strategy(), 1..40), proptest::bool::weighted(0.3)),
+            1..12,
+        ),
+    ) {
+        let (mut db, schema) = create_db(Arc::new(MemVfs::new()), "spill.db", start);
+        shrink_page_memory(&mut db);
+        let mut model = Model::default();
+        db.write(|db| seed.iter().try_for_each(|op| apply(db, schema, &mut model, op)))
+            .expect("seed");
+        for (ops, rollback) in &steps {
+            let mut scratch = model.clone();
+            db.begin_write().expect("begin");
+            for op in ops {
+                apply(&mut db, schema, &mut scratch, op).expect("apply");
+            }
+            if *rollback {
+                db.rollback().expect("rollback");
+            } else {
+                db.commit().expect("commit");
+                model = scratch;
+            }
+            verify(&mut db, schema, &model);
+        }
+    }
+}
+
+#[test]
+fn model_transactions_spill_with_shrunken_page_memory() {
+    let (mut db, schema) = create_db(Arc::new(MemVfs::new()), "spills.db", 1);
+    shrink_page_memory(&mut db);
+    let mut model = Model::default();
+    db.begin_write().expect("begin");
+    for index in 0..20 {
+        let op = match index % 2 {
+            0 => Op::CreateNode { labels: vec![1, 2] },
+            _ => Op::CreateEdge {
+                src: index,
+                dst: index / 2,
+                edge_type: 1,
+            },
+        };
+        apply(&mut db, schema, &mut model, &op).expect("apply");
+    }
+
+    assert!(
+        db.pager.spilled(),
+        "a 20-operation transaction did not spill"
+    );
+    db.commit().expect("commit");
+    verify(&mut db, schema, &model);
+}
+
+/// Inputs of a power-loss property case.
+struct PowerLossCase {
+    start: u64,
+    seed: Vec<Op>,
+    before: Vec<Op>,
+    during: Vec<Op>,
+    fail_after: u64,
+    torn: bool,
+    outage: u64,
+}
+
+/// Cache, spill and fragment limits small enough that every transaction
+/// writing more than two pages spills.
+fn shrink_page_memory(db: &mut Database) {
+    db.pager.set_cache_capacity(8);
+    db.pager.set_spill_threshold(2);
+    db.fragments.set_cache_capacity(1);
+}
+
+/// Commit `case.before` durably, then run `case.during` in one transaction
+/// with I/O failing after `case.fail_after` operations, cut power, and
+/// check that recovery yields the old or the new state (the new one if the
+/// commit succeeded) with a clean checker.
+fn power_loss_case(case: &PowerLossCase, spill: bool) -> std::result::Result<(), TestCaseError> {
+    let mut model = Model::default();
+    let mut next_model = Model::default();
+    let vfs = Arc::new(MemVfs::new());
+    let (committed, schema) = {
+        let (mut db, schema) = create_db(vfs.clone(), "power.db", case.start);
+        if spill {
+            shrink_page_memory(&mut db);
+        }
+        for op in case.seed.iter().chain(&case.before) {
+            db.write(|db| apply(db, schema, &mut model, op))
+                .expect("apply");
+        }
+        vfs.track_power_loss();
+        next_model.clone_from(&model);
+        db.begin_write().expect("begin");
+        let fault = FaultConfig {
+            fail_after_ops: Some(case.fail_after),
+            torn_write: case.torn,
+        };
+        if spill {
+            vfs.inject_fault(fault);
+        }
+        let applied = case
+            .during
+            .iter()
+            .try_for_each(|op| apply(&mut db, schema, &mut next_model, op));
+        if !spill {
+            vfs.inject_fault(fault);
+        }
+        if applied.is_err() {
+            next_model.clone_from(&model);
+        }
+        (applied.is_ok() && db.commit().is_ok(), schema)
+    };
+    let disk = Arc::new(MemVfs::from_store(vfs.power_loss(case.outage)));
+    let mut db =
+        Database::open(disk, Path::new("power.db"), OpenMode::ReadWrite).expect("reopen recovers");
+    let recovered = snapshot(&mut db, schema);
+    prop_assert!(
+        recovered == model || recovered == next_model,
+        "recovered a mixed state"
+    );
+    prop_assert!(
+        !committed || recovered == next_model,
+        "lost a successful commit"
+    );
+    verify(&mut db, schema, &recovered);
+    Ok(())
 }
 
 /// The model a database's records describe.

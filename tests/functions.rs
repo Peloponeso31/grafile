@@ -512,3 +512,64 @@ fn point_maps_take_a_crs_and_reject_unknown_keys() {
         assert_eq!(err.code(), grafile::ErrorCode::Type, "{source}");
     }
 }
+
+/// `UNWIND range(...)` generates its integers lazily; it must produce
+/// exactly what the materialized `range()` list holds, and fail the same
+/// way.
+#[test]
+fn unwound_ranges_match_materialized_ranges() {
+    let mut conn = connection();
+    let max = i64::MAX;
+    let min = i64::MIN;
+    let cases = [
+        "0, 5".to_owned(),
+        "5, 0, -2".to_owned(),
+        "0, -3".to_owned(),
+        "0, 0, -7".to_owned(),
+        "1, 0, 2".to_owned(),
+        "0, 1, -2".to_owned(),
+        "-7, 7, 3".to_owned(),
+        "7, -7, -3".to_owned(),
+        "1, 10, 9".to_owned(),
+        "1, 10, 10".to_owned(),
+        format!("{}, {max}", max - 2),
+        format!("{}, {min}, -1", min + 2),
+        format!("{min}, {max}, {max}"),
+        format!("{max}, {min}, {min}"),
+        format!("{}, {max}, 2", max - 3),
+        "null, 3".to_owned(),
+        "1, null".to_owned(),
+        "1, 3, null".to_owned(),
+    ];
+    for args in &cases {
+        let lazy = query(
+            &mut conn,
+            &format!("UNWIND range({args}) AS x RETURN collect(x) AS xs"),
+        );
+        let eager = query(
+            &mut conn,
+            &format!("RETURN coalesce(range({args}), []) AS xs"),
+        );
+        assert_eq!(lazy, eager, "range({args})");
+    }
+    for args in ["2, 8, 0", "1.1, 8, 1", "1, 'x'", "0, 10000000"] {
+        let lazy = conn
+            .query(
+                &format!("UNWIND range({args}) AS x RETURN count(x)"),
+                &Params::new(),
+            )
+            .map(|_| ())
+            .expect_err("lazy range fails");
+        let eager = conn
+            .query(&format!("RETURN range({args})"), &Params::new())
+            .map(|_| ())
+            .expect_err("range fails");
+        assert_eq!(lazy.code(), eager.code(), "range({args})");
+        assert_eq!(lazy.message(), eager.message(), "range({args})");
+    }
+    let counted = query(
+        &mut conn,
+        "UNWIND range(1, 9999999) AS x RETURN count(x), sum(x)",
+    );
+    assert_eq!(counted, vec![vec!["9999999", "49999995000000"]]);
+}

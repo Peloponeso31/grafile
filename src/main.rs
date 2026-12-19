@@ -6,6 +6,7 @@
 //! grafile [database] script.cypher
 //! grafile check FILE [--rebuild]   verify integrity; exit status 1 on findings
 //! grafile backup SRC DST [--timeout MS]   write a checked copy while others write
+//! grafile vacuum FILE [--timeout MS]       compact FILE, returning free space
 //! ```
 //!
 //! Options: `--readonly`, `--timeout MS`, `--param NAME=EXPR`, `--init FILE`,
@@ -26,6 +27,7 @@ use anyhow::{Context, Result};
 use grafile::api::{Connection, Params, Rows};
 use grafile::cypher::lexer::{KEYWORDS, TokenClass, highlight_spans};
 use grafile::cypher::{Clause, Statement, StatementScanner, split_statements};
+use grafile::engine::Database;
 use grafile::error::did_you_mean;
 use grafile::json::{JsonColors, JsonOptions, format_unix_utc, row_object_json, value_json};
 use grafile::planner::procedure_names;
@@ -68,6 +70,9 @@ fn run() -> Result<ExitCode> {
     }
     if args.first().is_some_and(|arg| arg == "backup") {
         return run_backup(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "vacuum") {
+        return run_vacuum(&args[1..]);
     }
     let cli = Cli::parse(&args)?;
     let path = cli.path.as_deref().unwrap_or("grafile.db");
@@ -258,6 +263,54 @@ fn backup_database(conn: &mut Connection, dst: &str) -> Result<()> {
         .backup_with_progress(Path::new(dst), &progress);
     progress.finish_and_clear();
     outcome.with_context(|| format!("backup to `{dst}` failed"))
+}
+
+/// `grafile vacuum FILE [--timeout MS]`: compact FILE through
+/// [`Connection::vacuum`], waiting up to the timeout for other connections.
+fn run_vacuum(args: &[String]) -> Result<ExitCode> {
+    const USAGE: &str = "usage: grafile vacuum FILE [--timeout MS]";
+    let mut timeout = Duration::ZERO;
+    let mut path: Option<&str> = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--timeout" => timeout = parse_millis(args.next().context(USAGE)?)?,
+            other if path.is_none() => path = Some(other),
+            other => anyhow::bail!("unexpected argument `{other}`; {USAGE}"),
+        }
+    }
+    let path = path.context(USAGE)?;
+    let mut conn = Connection::open_with_busy_timeout(
+        Arc::new(StdVfs),
+        Path::new(path),
+        OpenMode::ReadWrite,
+        timeout,
+    )
+    .with_context(|| format!("cannot open `{path}`"))?;
+    println!("{}", vacuum_database(&mut conn)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Vacuum `conn` with a progress bar, shared by `grafile vacuum` and
+/// `.vacuum`, describing how the file size changed.
+fn vacuum_database(conn: &mut Connection) -> Result<String> {
+    let path = conn.database().path().to_path_buf();
+    let size = || {
+        std::fs::metadata(&path)
+            .map(|meta| meta.len())
+            .with_context(|| format!("cannot read the size of `{}`", path.display()))
+    };
+    let before = size()?;
+    let progress = record_progress("copying records");
+    let outcome = conn.database_mut().vacuum_with_progress(&progress);
+    progress.finish_and_clear();
+    outcome.context("vacuum failed; the database is unchanged")?;
+    Ok(format!(
+        "vacuumed {}: {} -> {}",
+        path.display(),
+        format_size(before),
+        format_size(size()?)
+    ))
 }
 
 /// Progress over records for `check`; hidden when stderr is not a terminal.
@@ -796,6 +849,26 @@ fn run_dot_command(
             run_query(conn, "SHOW INDEXES", settings)?;
             run_query(conn, "SHOW CONSTRAINTS", settings)?;
         }
+        ".cache" => match argument {
+            "" => println!("cache: {} pages", conn.cache_size()),
+            text => match text.parse::<usize>() {
+                Ok(pages) => {
+                    conn.set_cache_size(pages);
+                    settings.note(&format!("cache {} pages", conn.cache_size()));
+                }
+                Err(_) => println!("usage: .cache PAGES"),
+            },
+        },
+        ".sortmem" => match argument {
+            "" => println!("sortmem: {} bytes", conn.sort_memory()),
+            text => match text.parse::<usize>() {
+                Ok(bytes) => {
+                    conn.set_sort_memory(bytes);
+                    settings.note(&format!("sortmem {bytes} bytes"));
+                }
+                Err(_) => println!("usage: .sortmem BYTES"),
+            },
+        },
         ".timeout" => match argument {
             "" => println!("timeout: {} ms", conn.busy_timeout().as_millis()),
             text => match parse_millis(text) {
@@ -813,6 +886,10 @@ fn run_dot_command(
                 settings.note(&format!("backed up to {dst}"));
             }
         },
+        ".vacuum" => {
+            let summary = vacuum_database(conn)?;
+            settings.note(&summary);
+        }
         ".clear" | ".cls" => clear_screen(),
         ".param" => run_param_command(conn, argument, settings)?,
         ".read" => {
@@ -1056,17 +1133,58 @@ fn print_modes() {
     println!("available modes: {}", names.join(" "));
 }
 
+/// Run `source` and print its rows. Modes that print a row per line print
+/// each row as the query produces it, so a large result never sits in
+/// memory; grid modes size their columns from every row first, as SQLite's
+/// do.
 fn run_query(conn: &mut Connection, source: &str, settings: &Settings) -> Result<()> {
     let start = Instant::now();
-    let rows = conn.query(source, &settings.params)?;
-    let elapsed = start.elapsed();
-    let output = render_rows(conn, &rows, settings)?;
-    print!("{output}");
-    let _ = std::io::stdout().flush();
+    let Some(format) = row_format(settings.mode) else {
+        let rows = conn.query(source, &settings.params)?;
+        let elapsed = start.elapsed();
+        let output = render_rows(conn, &rows, settings)?;
+        print!("{output}");
+        let _ = std::io::stdout().flush();
+        print_timer(settings, elapsed);
+        return Ok(());
+    };
+    let mut stream = conn.stream(source, &settings.params)?;
+    let columns = stream.columns().to_vec();
+    // `StdoutLock` holds the lock for the whole result; `BufWriter` batches
+    // the writes, which `print!` would otherwise make line by line.
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    if columns.is_empty() {
+        // A statement without columns (a write or DDL) finished in `stream`.
+        out.write_all(b"OK\n")?;
+    } else {
+        let mut text = rows_preamble(&format, &columns, settings);
+        let mut index = 0;
+        while let Some(row) = stream.next() {
+            render_row(
+                stream.database_mut(),
+                &format,
+                &columns,
+                &row?,
+                index,
+                settings,
+                &mut text,
+            )?;
+            out.write_all(text.as_bytes())?;
+            text.clear();
+            index += 1;
+        }
+        out.write_all(text.as_bytes())?;
+    }
+    out.flush()?;
+    drop(out);
+    print_timer(settings, start.elapsed());
+    Ok(())
+}
+
+fn print_timer(settings: &Settings, elapsed: Duration) {
     if settings.timer {
         println!("({:.3} ms)", elapsed.as_secs_f64() * 1000.0);
     }
-    Ok(())
 }
 
 // ---- rendering ----
@@ -1076,20 +1194,136 @@ fn render_rows(conn: &mut Connection, rows: &Rows, settings: &Settings) -> Resul
     if rows.columns().is_empty() {
         return Ok("OK\n".to_owned());
     }
-    match settings.mode {
-        OutputMode::Json => render_json(conn, rows, settings),
-        OutputMode::Csv => render_delimited(conn, rows, settings, Delimiter::Csv),
-        OutputMode::List => render_delimited(conn, rows, settings, Delimiter::Text("|")),
-        OutputMode::Tabs => render_delimited(conn, rows, settings, Delimiter::Text("\t")),
-        OutputMode::Quote => render_quote(conn, rows, settings),
-        OutputMode::Line => render_line(conn, rows, settings),
-        mode => render_grid(conn, rows, settings, mode),
+    let Some(format) = row_format(settings.mode) else {
+        return render_grid(conn.database_mut(), rows, settings, settings.mode);
+    };
+    let mut out = rows_preamble(&format, rows.columns(), settings);
+    for (index, row) in rows.rows().iter().enumerate() {
+        render_row(
+            conn.database_mut(),
+            &format,
+            rows.columns(),
+            row,
+            index,
+            settings,
+            &mut out,
+        )?;
     }
+    Ok(out)
+}
+
+/// How a mode that prints each row on its own lays rows out.
+enum RowFormat {
+    Json,
+    Line,
+    Quote,
+    Delimited(Delimiter),
+}
+
+/// The row layout of `mode`, or `None` for grid modes, which align every
+/// row to the widest cell of its column.
+fn row_format(mode: OutputMode) -> Option<RowFormat> {
+    match mode {
+        OutputMode::Json => Some(RowFormat::Json),
+        OutputMode::Line => Some(RowFormat::Line),
+        OutputMode::Quote => Some(RowFormat::Quote),
+        OutputMode::Csv => Some(RowFormat::Delimited(Delimiter::Csv)),
+        OutputMode::List => Some(RowFormat::Delimited(Delimiter::Text("|"))),
+        OutputMode::Tabs => Some(RowFormat::Delimited(Delimiter::Text("\t"))),
+        OutputMode::Table
+        | OutputMode::Box
+        | OutputMode::Qbox
+        | OutputMode::Psql
+        | OutputMode::Markdown
+        | OutputMode::Column => None,
+    }
+}
+
+/// What a row layout prints before the first row: the header line of the
+/// delimited layouts, when headers are on.
+fn rows_preamble(format: &RowFormat, columns: &[String], settings: &Settings) -> String {
+    match format {
+        RowFormat::Delimited(delimiter) if settings.headers => {
+            let mut out = join_fields(columns.iter().map(String::as_str), delimiter);
+            out.push_str(delimiter.terminator());
+            out
+        }
+        RowFormat::Delimited(_) | RowFormat::Json | RowFormat::Line | RowFormat::Quote => {
+            String::new()
+        }
+    }
+}
+
+/// Append the row at `index` of a result to `out`.
+fn render_row(
+    db: &mut Database,
+    format: &RowFormat,
+    columns: &[String],
+    row: &[Value],
+    index: usize,
+    settings: &Settings,
+    out: &mut String,
+) -> Result<()> {
+    match format {
+        RowFormat::Json => {
+            out.push_str(&row_object_json(
+                db,
+                columns,
+                row,
+                json_options(settings),
+                0,
+            )?);
+            out.push('\n');
+        }
+        RowFormat::Line => {
+            if index > 0 {
+                out.push('\n');
+            }
+            for (column, value) in row.iter().enumerate() {
+                let name = columns.get(column).map(String::as_str).unwrap_or("?");
+                let lines = cell_lines(db, value, settings, OutputMode::Line)?;
+                match lines.split_first() {
+                    Some((first, rest)) => {
+                        out.push_str(name);
+                        out.push_str(": ");
+                        out.push_str(first);
+                        out.push('\n');
+                        for line in rest {
+                            out.push_str("  ");
+                            out.push_str(line);
+                            out.push('\n');
+                        }
+                    }
+                    None => {
+                        out.push_str(name);
+                        out.push_str(": \n");
+                    }
+                }
+            }
+        }
+        RowFormat::Quote => {
+            let mut fields = Vec::with_capacity(row.len());
+            for value in row {
+                fields.push(cell_lines(db, value, settings, OutputMode::Quote)?.join("\n"));
+            }
+            out.push_str(&fields.join(","));
+            out.push('\n');
+        }
+        RowFormat::Delimited(delimiter) => {
+            let mut fields = Vec::with_capacity(row.len());
+            for value in row {
+                fields.push(cell_lines(db, value, settings, settings.mode)?.join("\n"));
+            }
+            out.push_str(&join_fields(fields.iter().map(String::as_str), delimiter));
+            out.push_str(delimiter.terminator());
+        }
+    }
+    Ok(())
 }
 
 /// Build the lines of one cell (multi-line for pretty JSON).
 fn cell_lines(
-    conn: &mut Connection,
+    db: &mut Database,
     value: &Value,
     settings: &Settings,
     mode: OutputMode,
@@ -1098,7 +1332,7 @@ fn cell_lines(
         settings.pretty && (value_contains_entity(value) || matches!(value, Value::Map(_)));
     if pretty_json {
         let options = json_options(settings);
-        return Ok(value_json(conn.database_mut(), value, options, 0)?
+        return Ok(value_json(db, value, options, 0)?
             .split('\n')
             .map(str::to_owned)
             .collect());
@@ -1230,32 +1464,14 @@ enum Delimiter {
     Csv,
 }
 
-fn render_delimited(
-    conn: &mut Connection,
-    rows: &Rows,
-    settings: &Settings,
-    delimiter: Delimiter,
-) -> Result<String> {
-    let terminator = match delimiter {
-        Delimiter::Csv => "\r\n",
-        Delimiter::Text(_) => "\n",
-    };
-    let mut out = String::new();
-    if settings.headers {
-        let header: Vec<String> = rows.columns().to_vec();
-        out.push_str(&join_fields(header.iter().map(String::as_str), &delimiter));
-        out.push_str(terminator);
-    }
-    for row in rows.rows() {
-        let mut fields = Vec::with_capacity(row.len());
-        for value in row {
-            let lines = cell_lines(conn, value, settings, settings.mode)?;
-            fields.push(lines.join("\n"));
+impl Delimiter {
+    /// What ends each line: CSV uses CRLF (RFC 4180).
+    fn terminator(&self) -> &'static str {
+        match self {
+            Self::Csv => "\r\n",
+            Self::Text(_) => "\n",
         }
-        out.push_str(&join_fields(fields.iter().map(String::as_str), &delimiter));
-        out.push_str(terminator);
     }
-    Ok(out)
 }
 
 fn join_fields<'a>(fields: impl Iterator<Item = &'a str>, delimiter: &Delimiter) -> String {
@@ -1276,73 +1492,8 @@ fn csv_escape(field: &str) -> String {
     }
 }
 
-fn render_quote(conn: &mut Connection, rows: &Rows, settings: &Settings) -> Result<String> {
-    let mut out = String::new();
-    for row in rows.rows() {
-        let mut fields = Vec::with_capacity(row.len());
-        for value in row {
-            let lines = cell_lines(conn, value, settings, OutputMode::Quote)?;
-            fields.push(lines.join("\n"));
-        }
-        out.push_str(&fields.join(","));
-        out.push('\n');
-    }
-    Ok(out)
-}
-
-fn render_line(conn: &mut Connection, rows: &Rows, settings: &Settings) -> Result<String> {
-    let mut out = String::new();
-    for (row_index, row) in rows.rows().iter().enumerate() {
-        if row_index > 0 {
-            out.push('\n');
-        }
-        for (column, value) in row.iter().enumerate() {
-            let name = rows
-                .columns()
-                .get(column)
-                .map(String::as_str)
-                .unwrap_or("?");
-            let lines = cell_lines(conn, value, settings, OutputMode::Line)?;
-            match lines.split_first() {
-                Some((first, rest)) => {
-                    out.push_str(name);
-                    out.push_str(": ");
-                    out.push_str(first);
-                    out.push('\n');
-                    for line in rest {
-                        out.push_str("  ");
-                        out.push_str(line);
-                        out.push('\n');
-                    }
-                }
-                None => {
-                    out.push_str(name);
-                    out.push_str(": \n");
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn render_json(conn: &mut Connection, rows: &Rows, settings: &Settings) -> Result<String> {
-    let options = json_options(settings);
-    let mut out = String::new();
-    for row in rows.rows() {
-        out.push_str(&row_object_json(
-            conn.database_mut(),
-            rows.columns(),
-            row,
-            options,
-            0,
-        )?);
-        out.push('\n');
-    }
-    Ok(out)
-}
-
 fn render_grid(
-    conn: &mut Connection,
+    db: &mut Database,
     rows: &Rows,
     settings: &Settings,
     mode: OutputMode,
@@ -1351,7 +1502,7 @@ fn render_grid(
     for row in rows.rows() {
         let mut row_cells = Vec::with_capacity(row.len());
         for value in row {
-            row_cells.push(cell_lines(conn, value, settings, mode)?);
+            row_cells.push(cell_lines(db, value, settings, mode)?);
         }
         cells.push(row_cells);
     }
@@ -1801,9 +1952,24 @@ const DOT_COMMANDS: &[(&str, &str, &str)] = &[
         "wait up to MS for locks held elsewhere (default 0)",
     ),
     (
+        ".cache",
+        ".cache PAGES",
+        "pages kept in memory, cached and changed (default 2048)",
+    ),
+    (
+        ".sortmem",
+        ".sortmem BYTES",
+        "bytes a sort buffers before spilling (default 16 MiB)",
+    ),
+    (
         ".backup",
         ".backup FILE",
         "write a checked copy of the database to FILE",
+    ),
+    (
+        ".vacuum",
+        ".vacuum",
+        "compact the database, returning space freed by deletes",
     ),
     (".clear", ".clear (.cls)", "clear the terminal screen"),
     (".cls", ".cls", "clear the terminal screen"),
@@ -1828,6 +1994,8 @@ usage:
                                             --rebuild regenerates bitmaps and indexes
   grafile backup SRC DST [--timeout MS]     copy SRC to DST while other connections
                                             write; DST is checked before it is replaced
+  grafile vacuum FILE [--timeout MS]        compact FILE, returning the space freed by
+                                            deletes; needs about twice its size free
 
 options:
   --readonly            open an existing database read-only
@@ -2169,6 +2337,24 @@ mod tests {
         run_dot_command(&mut conn, ".timeout soon", &mut settings).expect("usage");
         assert_eq!(conn.busy_timeout(), Duration::from_millis(2500));
         run_dot_command(&mut conn, ".timeout", &mut settings).expect("show");
+    }
+
+    #[test]
+    fn cache_and_sortmem_commands_set_the_memory_limits() {
+        let mut conn = connection("memory.db");
+        let mut settings = settings(OutputMode::Table);
+
+        run_dot_command(&mut conn, ".cache 512", &mut settings).expect("cache");
+        run_dot_command(&mut conn, ".cache lots", &mut settings).expect("usage");
+        run_dot_command(&mut conn, ".sortmem 1048576", &mut settings).expect("sortmem");
+        run_dot_command(&mut conn, ".sortmem much", &mut settings).expect("usage");
+        run_dot_command(&mut conn, ".cache", &mut settings).expect("show");
+        run_dot_command(&mut conn, ".sortmem", &mut settings).expect("show");
+
+        assert_eq!(conn.cache_size(), 512);
+        assert_eq!(conn.sort_memory(), 1 << 20);
+        run_dot_command(&mut conn, ".cache 1", &mut settings).expect("cache");
+        assert_eq!(conn.cache_size(), 8, "clamped to the minimum");
     }
 
     #[test]

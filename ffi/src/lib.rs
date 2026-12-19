@@ -21,14 +21,14 @@
 //! [`grafile_free`]. [`grafile_errmsg`] returns a borrowed pointer that stays
 //! valid until the next error on the same handle.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_longlong, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use grafile::api::{Connection, Params};
+use grafile::api::{Connection, Params, StreamId};
 use grafile::json::{JsonOptions, header_json, rows_json_array, value_json};
 use grafile::record::Value;
 use grafile::vfs::{OpenMode, StdVfs};
@@ -51,6 +51,8 @@ pub const GRAFILE_IOERR: c_int = 10;
 pub const GRAFILE_CORRUPT: c_int = 11;
 /// A referenced entity does not exist.
 pub const GRAFILE_NOTFOUND: c_int = 12;
+/// The disk or the file's size limit is full.
+pub const GRAFILE_FULL: c_int = 13;
 /// Value out of range.
 pub const GRAFILE_TOOBIG: c_int = 18;
 /// Uniqueness constraint violated.
@@ -123,10 +125,15 @@ pub struct GrafileDb {
     inner: Arc<DbInner>,
 }
 
-struct StmtResult {
-    columns: Vec<String>,
-    column_names: Vec<CString>,
-    rows: Vec<Vec<Value>>,
+/// Where a statement is in its run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    /// The next step runs the statement from the start.
+    Unstarted,
+    /// Rows come from this open stream of the connection.
+    Streaming(StreamId),
+    /// The last step returned `GRAFILE_DONE`; later steps do too.
+    Done,
 }
 
 /// Prepared statement handle.
@@ -134,9 +141,32 @@ pub struct GrafileStmt {
     inner: Arc<DbInner>,
     source: String,
     params_json: Option<String>,
-    result: Option<StmtResult>,
-    position: usize,
+    /// Column names of the last run; `None` until its first step.
+    column_names: Option<Vec<CString>>,
+    progress: Progress,
+    /// The row the last `GRAFILE_ROW` produced.
+    row: Option<Vec<Value>>,
     scratch: Vec<CString>,
+}
+
+impl GrafileStmt {
+    /// Close the statement's stream, if open, so the next step runs it again.
+    fn rewind(&mut self) {
+        if let Progress::Streaming(id) = self.progress
+            && let Ok(mut conn) = self.inner.conn.lock()
+        {
+            conn.close_stream(id);
+        }
+        self.progress = Progress::Unstarted;
+        self.row = None;
+        self.scratch.clear();
+    }
+}
+
+impl Drop for GrafileStmt {
+    fn drop(&mut self) {
+        self.rewind();
+    }
 }
 
 fn code_of(err: &grafile::Error) -> c_int {
@@ -145,6 +175,7 @@ fn code_of(err: &grafile::Error) -> c_int {
         grafile::ErrorCode::Corrupt => GRAFILE_CORRUPT,
         grafile::ErrorCode::NotADb => GRAFILE_NOTADB,
         grafile::ErrorCode::Io => GRAFILE_IOERR,
+        grafile::ErrorCode::Full => GRAFILE_FULL,
         grafile::ErrorCode::Busy => GRAFILE_BUSY,
         grafile::ErrorCode::Locked => GRAFILE_LOCKED,
         grafile::ErrorCode::ReadOnly => GRAFILE_READONLY,
@@ -319,14 +350,7 @@ fn kind_of(value: &Value) -> c_int {
 }
 
 fn current_value(stmt: &GrafileStmt, index: c_int) -> Option<&Value> {
-    if index < 0 || stmt.position == 0 {
-        return None;
-    }
-    stmt.result
-        .as_ref()?
-        .rows
-        .get(stmt.position - 1)?
-        .get(index as usize)
+    stmt.row.as_ref()?.get(usize::try_from(index).ok()?)
 }
 
 /// Library version as an integer: major * 1_000_000 + minor * 1_000 + patch.
@@ -692,6 +716,7 @@ pub unsafe extern "C" fn grafile_check_json(
             Ok(conn) => conn,
             Err(_) => return set_error(inner, GRAFILE_INTERNAL, "connection mutex poisoned"),
         };
+        conn.finish_streams();
         match conn.database_mut().check_integrity() {
             Ok(report) => {
                 if let Err(message) = unsafe { write_string(out_json, &report.to_json()) } {
@@ -703,6 +728,39 @@ pub unsafe extern "C" fn grafile_check_json(
             Err(err) => report(inner, &err),
         }
     })
+}
+
+/// Bound page memory to `pages` cached pages plus as many changed pages per
+/// write transaction, which are written to the file early beyond that.
+/// Values below 8 count as 8.
+///
+/// # Safety
+///
+/// `db` must be null or a valid handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grafile_cache_size(db: *mut GrafileDb, pages: c_int) -> c_int {
+    unsafe {
+        with_connection(db, |conn| {
+            conn.set_cache_size(usize::try_from(pages).unwrap_or(0));
+            Ok(())
+        })
+    }
+}
+
+/// Set how many bytes of rows a sort or `DISTINCT` buffers before spilling
+/// sorted runs to temporary files. Zero or negative spills every row.
+///
+/// # Safety
+///
+/// `db` must be null or a valid handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grafile_sort_memory(db: *mut GrafileDb, bytes: c_longlong) -> c_int {
+    unsafe {
+        with_connection(db, |conn| {
+            conn.set_sort_memory(usize::try_from(bytes).unwrap_or(0));
+            Ok(())
+        })
+    }
 }
 
 /// Set how long calls on this handle wait for locks held by other
@@ -737,6 +795,17 @@ pub unsafe extern "C" fn grafile_backup(db: *mut GrafileDb, dst_path: *const c_c
             conn.backup(dst)
         })
     }
+}
+
+/// Rebuild the database into a compact file and replace it, returning the
+/// space freed by deletes to the filesystem; see [`Connection::vacuum`].
+///
+/// # Safety
+///
+/// `db` must be null or a valid handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grafile_vacuum(db: *mut GrafileDb) -> c_int {
+    unsafe { with_connection(db, |conn| conn.vacuum()) }
 }
 
 /// Begin a write transaction.
@@ -802,8 +871,9 @@ pub unsafe extern "C" fn grafile_prepare(
             inner: db_ref.inner.clone(),
             source: cypher,
             params_json: None,
-            result: None,
-            position: 0,
+            column_names: None,
+            progress: Progress::Unstarted,
+            row: None,
             scratch: Vec::new(),
         });
         unsafe { *out_stmt = Box::into_raw(stmt) };
@@ -838,10 +908,9 @@ pub unsafe extern "C" fn grafile_bind_params_json(
         {
             return set_error(&inner, GRAFILE_MISUSE, &message);
         }
+        stmt.rewind();
         stmt.params_json = params;
-        stmt.result = None;
-        stmt.position = 0;
-        stmt.scratch.clear();
+        stmt.column_names = None;
         clear_error(&inner);
         GRAFILE_OK
     })
@@ -849,6 +918,14 @@ pub unsafe extern "C" fn grafile_bind_params_json(
 
 /// Advance the statement: [`GRAFILE_ROW`] on a row, [`GRAFILE_DONE`] at the
 /// end, or an error code.
+///
+/// A read-only statement produces its rows as it is stepped, holding the
+/// shared lock until it is done, reset or finalized. A statement that
+/// writes runs to completion (and commits, outside a transaction) on its
+/// first step. Any other statement on the connection first runs an
+/// unfinished one to its end, keeping the rest of its rows in memory.
+///
+/// After an error the next step runs the statement again from the start.
 ///
 /// # Safety
 ///
@@ -861,42 +938,55 @@ pub unsafe extern "C" fn grafile_step(stmt: *mut GrafileStmt) -> c_int {
     let inner = stmt.inner.clone();
     guarded(Some(&inner), || {
         stmt.scratch.clear();
-        if stmt.result.is_none() {
-            let params = match params_from_json(stmt.params_json.as_deref()) {
-                Ok(params) => params,
-                Err(message) => return set_error(&inner, GRAFILE_MISUSE, &message),
-            };
-            let mut conn = match inner.conn.lock() {
-                Ok(conn) => conn,
-                Err(_) => return set_error(&inner, GRAFILE_INTERNAL, "connection mutex poisoned"),
-            };
-            match conn.query(&stmt.source, &params) {
-                Ok(rows) => {
-                    let columns = rows.columns().to_vec();
-                    let column_names = columns.iter().map(|name| sanitize(name)).collect();
-                    stmt.result = Some(StmtResult {
-                        columns,
-                        column_names,
-                        rows: rows.rows().to_vec(),
-                    });
-                    stmt.position = 0;
-                }
-                Err(err) => return report(&inner, &err),
+        let mut conn = match inner.conn.lock() {
+            Ok(conn) => conn,
+            Err(_) => return set_error(&inner, GRAFILE_INTERNAL, "connection mutex poisoned"),
+        };
+        let id = match stmt.progress {
+            Progress::Done => {
+                clear_error(&inner);
+                return GRAFILE_DONE;
             }
-        }
-        let result = stmt.result.as_ref().expect("result was just materialized");
-        if stmt.position < result.rows.len() {
-            stmt.position += 1;
-            clear_error(&inner);
-            GRAFILE_ROW
-        } else {
-            clear_error(&inner);
-            GRAFILE_DONE
+            Progress::Streaming(id) => id,
+            Progress::Unstarted => {
+                let params = match params_from_json(stmt.params_json.as_deref()) {
+                    Ok(params) => params,
+                    Err(message) => return set_error(&inner, GRAFILE_MISUSE, &message),
+                };
+                let id = match conn.open_stream(&stmt.source, &params) {
+                    Ok(id) => id,
+                    Err(err) => return report(&inner, &err),
+                };
+                let columns = conn.stream_columns(id).unwrap_or_default();
+                stmt.column_names = Some(columns.iter().map(|name| sanitize(name)).collect());
+                stmt.progress = Progress::Streaming(id);
+                id
+            }
+        };
+        match conn.next_stream_row(id) {
+            Ok(Some(row)) => {
+                stmt.row = Some(row);
+                clear_error(&inner);
+                GRAFILE_ROW
+            }
+            Ok(None) => {
+                conn.close_stream(id);
+                stmt.progress = Progress::Done;
+                clear_error(&inner);
+                GRAFILE_DONE
+            }
+            Err(err) => {
+                conn.close_stream(id);
+                stmt.progress = Progress::Unstarted;
+                report(&inner, &err)
+            }
         }
     })
 }
 
-/// Reset the statement to the start of its result.
+/// Reset the statement: its stream (and lock) is released and the next
+/// step runs it again from the start, as `sqlite3_reset` does. Bound
+/// parameters are kept.
 ///
 /// # Safety
 ///
@@ -906,10 +996,12 @@ pub unsafe extern "C" fn grafile_reset(stmt: *mut GrafileStmt) -> c_int {
     let Some(stmt) = (unsafe { stmt.as_mut() }) else {
         return GRAFILE_MISUSE;
     };
-    stmt.position = 0;
-    stmt.scratch.clear();
-    clear_error(&stmt.inner);
-    GRAFILE_OK
+    let inner = stmt.inner.clone();
+    guarded(Some(&inner), || {
+        stmt.rewind();
+        clear_error(&inner);
+        GRAFILE_OK
+    })
 }
 
 /// Destroy a statement.
@@ -933,8 +1025,8 @@ pub unsafe extern "C" fn grafile_finalize(stmt: *mut GrafileStmt) {
 /// `stmt` must be null or a valid statement.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn grafile_column_count(stmt: *mut GrafileStmt) -> c_int {
-    match unsafe { stmt.as_ref() }.and_then(|stmt| stmt.result.as_ref()) {
-        Some(result) => result.columns.len() as c_int,
+    match unsafe { stmt.as_ref() }.and_then(|stmt| stmt.column_names.as_ref()) {
+        Some(names) => names.len() as c_int,
         None => 0,
     }
 }
@@ -952,8 +1044,8 @@ pub unsafe extern "C" fn grafile_column_name(
     if index < 0 {
         return std::ptr::null();
     }
-    match unsafe { stmt.as_ref() }.and_then(|stmt| stmt.result.as_ref()) {
-        Some(result) => match result.column_names.get(index as usize) {
+    match unsafe { stmt.as_ref() }.and_then(|stmt| stmt.column_names.as_ref()) {
+        Some(names) => match names.get(index as usize) {
             Some(name) => name.as_ptr(),
             None => std::ptr::null(),
         },
@@ -1210,6 +1302,198 @@ mod tests {
         fn drop(&mut self) {
             unsafe { grafile_close(self.db) };
         }
+    }
+
+    /// Every remaining row of `stmt`'s single integer column.
+    fn remaining_ints(stmt: *mut GrafileStmt) -> Vec<i64> {
+        let mut values = Vec::new();
+        loop {
+            match unsafe { grafile_step(stmt) } {
+                GRAFILE_ROW => {
+                    let mut value = 0i64;
+                    assert_eq!(
+                        unsafe { grafile_column_int64(stmt, 0, &mut value) },
+                        GRAFILE_OK
+                    );
+                    values.push(value);
+                }
+                GRAFILE_DONE => return values,
+                code => panic!("step failed with {code}"),
+            }
+        }
+    }
+
+    fn first_int(stmt: *mut GrafileStmt) -> i64 {
+        assert_eq!(unsafe { grafile_step(stmt) }, GRAFILE_ROW);
+        let mut value = 0i64;
+        assert_eq!(
+            unsafe { grafile_column_int64(stmt, 0, &mut value) },
+            GRAFILE_OK
+        );
+        value
+    }
+
+    #[test]
+    fn streamed_statements_interleave_with_other_statements() {
+        let db = TestDb::new("interleave.db");
+        assert_eq!(
+            db.exec("UNWIND range(1, 100) AS i CREATE (:N {i: i})"),
+            GRAFILE_OK
+        );
+        let ascending = db.prepare("MATCH (n:N) RETURN n.i ORDER BY n.i");
+        let descending = db.prepare("MATCH (n:N) RETURN n.i ORDER BY n.i DESC");
+        assert_eq!(first_int(ascending), 1);
+        assert_eq!(first_int(descending), 100);
+        assert_eq!(first_int(ascending), 2);
+        // Writing finishes both streams first: they keep their old rows.
+        assert_eq!(db.exec("MATCH (n:N) SET n.i = n.i + 1000"), GRAFILE_OK);
+        let json = db.query_json("MATCH (n:N) RETURN min(n.i) AS low");
+        assert!(json.contains("1001"), "{json}");
+        assert_eq!(remaining_ints(ascending), (3..=100).collect::<Vec<_>>());
+        assert_eq!(
+            remaining_ints(descending),
+            (1..=99).rev().collect::<Vec<_>>()
+        );
+        assert_eq!(unsafe { grafile_step(ascending) }, GRAFILE_DONE);
+
+        // Entities read while their statement streams.
+        let nodes = db.prepare("MATCH (n:N) RETURN n LIMIT 2");
+        assert_eq!(unsafe { grafile_step(nodes) }, GRAFILE_ROW);
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { grafile_column_json(nodes, 0, &mut out) },
+            GRAFILE_OK
+        );
+        let json = unsafe { CStr::from_ptr(out) }
+            .to_str()
+            .expect("utf8")
+            .to_owned();
+        unsafe { grafile_free(out as *mut c_void) };
+        assert!(json.contains("\"labels\":[\"N\"]"), "{json}");
+        assert_eq!(remaining_ints_len(nodes), 1);
+        for stmt in [ascending, descending, nodes] {
+            unsafe { grafile_finalize(stmt) };
+        }
+    }
+
+    fn remaining_ints_len(stmt: *mut GrafileStmt) -> usize {
+        let mut rows = 0;
+        while unsafe { grafile_step(stmt) } == GRAFILE_ROW {
+            rows += 1;
+        }
+        rows
+    }
+
+    #[test]
+    fn reset_runs_the_statement_again() {
+        let db = TestDb::new("reset.db");
+        let count = db.prepare("MATCH (n:N) RETURN count(n)");
+        assert_eq!(first_int(count), 0);
+        assert_eq!(db.exec("CREATE (:N)"), GRAFILE_OK);
+        assert_eq!(unsafe { grafile_reset(count) }, GRAFILE_OK);
+        assert_eq!(
+            unsafe { grafile_column_count(count) },
+            1,
+            "columns survive a reset"
+        );
+        assert_eq!(first_int(count), 1);
+
+        let create = db.prepare("CREATE (n:N) RETURN 7");
+        assert_eq!(first_int(create), 7);
+        assert_eq!(unsafe { grafile_step(create) }, GRAFILE_DONE);
+        assert_eq!(unsafe { grafile_reset(create) }, GRAFILE_OK);
+        assert_eq!(first_int(create), 7);
+        assert_eq!(unsafe { grafile_reset(count) }, GRAFILE_OK);
+        assert_eq!(first_int(count), 3, "each run of a write writes again");
+
+        // An error mid-stream ends the run; the next step starts over.
+        let failing = db.prepare("UNWIND [1, 0] AS x RETURN 10 / x");
+        assert_eq!(first_int(failing), 10);
+        assert_ne!(unsafe { grafile_step(failing) }, GRAFILE_ROW);
+        assert_ne!(unsafe { grafile_errcode(db.db) }, GRAFILE_OK);
+        assert_eq!(first_int(failing), 10);
+        for stmt in [count, create, failing] {
+            unsafe { grafile_finalize(stmt) };
+        }
+    }
+
+    /// A second handle on a file another [`TestDb`] owns.
+    struct SecondHandle(*mut GrafileDb);
+
+    impl SecondHandle {
+        fn open(owner: &TestDb, name: &str) -> Self {
+            let path = owner._dir.path().join(name);
+            let c_path = CString::new(path.to_str().expect("path")).expect("cstring");
+            let mut db: *mut GrafileDb = std::ptr::null_mut();
+            let code = unsafe { grafile_open(c_path.as_ptr(), &mut db, std::ptr::null_mut()) };
+            assert_eq!(code, GRAFILE_OK);
+            Self(db)
+        }
+
+        fn exec(&self, cypher: &str) -> c_int {
+            let cypher = CString::new(cypher).expect("cstring");
+            unsafe { grafile_exec(self.0, cypher.as_ptr(), std::ptr::null()) }
+        }
+    }
+
+    impl Drop for SecondHandle {
+        fn drop(&mut self) {
+            unsafe { grafile_close(self.0) };
+        }
+    }
+
+    #[test]
+    fn unfinished_statements_hold_the_lock_until_reset_or_finalized() {
+        let db = TestDb::new("lock.db");
+        let other = SecondHandle::open(&db, "lock.db");
+        assert_eq!(
+            db.exec("UNWIND range(1, 10) AS i CREATE (:N {i: i})"),
+            GRAFILE_OK
+        );
+        let stmt = db.prepare("MATCH (n:N) RETURN n.i");
+        assert_eq!(first_int(stmt), 1);
+        assert_eq!(other.exec("CREATE (:N)"), GRAFILE_BUSY);
+        assert_eq!(unsafe { grafile_reset(stmt) }, GRAFILE_OK);
+        assert_eq!(other.exec("CREATE (:N)"), GRAFILE_OK);
+
+        assert_eq!(first_int(stmt), 1);
+        assert_eq!(other.exec("CREATE (:N)"), GRAFILE_BUSY);
+        unsafe { grafile_finalize(stmt) };
+        assert_eq!(other.exec("CREATE (:N)"), GRAFILE_OK);
+
+        // A statement stepped to the end holds nothing.
+        let stmt = db.prepare("MATCH (n:N) RETURN n.i");
+        assert_eq!(remaining_ints(stmt).len(), 12);
+        assert_eq!(other.exec("CREATE (:N)"), GRAFILE_OK);
+        unsafe { grafile_finalize(stmt) };
+    }
+
+    #[test]
+    fn memory_settings_reach_the_connection() {
+        let db = TestDb::new("memory.db");
+        let settings = |db: &TestDb| {
+            let conn = unsafe { &*db.db }.inner.conn.lock().expect("connection");
+            (conn.cache_size(), conn.sort_memory())
+        };
+
+        assert_eq!(unsafe { grafile_cache_size(db.db, 64) }, GRAFILE_OK);
+        assert_eq!(unsafe { grafile_sort_memory(db.db, 1 << 20) }, GRAFILE_OK);
+        assert_eq!(settings(&db), (64, 1 << 20));
+        assert_eq!(unsafe { grafile_cache_size(db.db, -3) }, GRAFILE_OK);
+        assert_eq!(unsafe { grafile_sort_memory(db.db, -5) }, GRAFILE_OK);
+        assert_eq!(settings(&db), (8, 0));
+        assert_eq!(
+            unsafe { grafile_cache_size(std::ptr::null_mut(), 64) },
+            GRAFILE_MISUSE
+        );
+        assert_eq!(
+            db.exec("UNWIND range(1, 2000) AS i CREATE (:N {i: i})"),
+            GRAFILE_OK
+        );
+        assert_eq!(
+            db.query_json("MATCH (n:N) WITH n ORDER BY n.i DESC LIMIT 1 RETURN n.i AS i"),
+            r#"[{"i":2000}]"#
+        );
     }
 
     #[test]

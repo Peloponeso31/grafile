@@ -79,7 +79,7 @@ impl Database {
         // `Arc::clone` copies the pointer, not the VFS.
         let vfs = Arc::clone(self.vfs());
         vfs.create_dir_all(dst)?;
-        let temp = temp_path(dst);
+        let temp = temp_sibling(dst, "backup");
         let outcome = self
             .write_verified_copy(&temp, progress)
             .and_then(|()| self.publish(&temp, dst, progress));
@@ -135,11 +135,12 @@ impl Database {
     }
 }
 
-/// A unique sibling of `dst`, so the final rename stays on one filesystem
-/// and is atomic.
-fn temp_path(dst: &Path) -> PathBuf {
-    let mut name = dst.as_os_str().to_owned();
-    name.push(format!(".backup-{}", uuid::Uuid::new_v4().simple()));
+/// A unique sibling of `path` named for `purpose`, so a final rename stays
+/// on one filesystem and is atomic, and concurrent operations never share a
+/// temporary file.
+pub(super) fn temp_sibling(path: &Path, purpose: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{purpose}-{}", uuid::Uuid::new_v4().simple()));
     PathBuf::from(name)
 }
 

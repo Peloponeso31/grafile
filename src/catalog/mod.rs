@@ -897,6 +897,10 @@ impl Catalog {
 
     /// Move a fulltext index to a new B+tree root, persisting the entry.
     ///
+    /// Like every catalog change, a moved root bumps the schema generation,
+    /// so other connections reload their catalog instead of reading the old
+    /// root, which after a split holds only part of the tree.
+    ///
     /// # Errors
     ///
     /// Returns `NotFound` when no fulltext index has this id.
@@ -914,19 +918,27 @@ impl Catalog {
             })?;
         def.root = root;
         let value = encode_fulltext_index(def);
-        self.insert_entry(pager, kind::NODE_FULLTEXT_INDEX, id, &value)
+        self.insert_entry(pager, kind::NODE_FULLTEXT_INDEX, id, &value)?;
+        pager.update_header(|header| header.schema_generation += 1);
+        Ok(())
     }
 
-    /// Rewrite the catalog entry for a node index (root may have moved).
+    /// Rewrite the catalog entry for a node index whose root moved, bumping
+    /// the schema generation (see [`Catalog::set_fulltext_root`]).
     pub fn update_node_index(&mut self, pager: &mut Pager, def: &NodeIndexDef) -> Result<()> {
         let (entry_kind, value) = encode_node_index(def);
-        self.insert_entry(pager, entry_kind, def.id, &value)
+        self.insert_entry(pager, entry_kind, def.id, &value)?;
+        pager.update_header(|header| header.schema_generation += 1);
+        Ok(())
     }
 
-    /// Rewrite the catalog entry for an edge index (root may have moved).
+    /// Rewrite the catalog entry for an edge index whose root moved, bumping
+    /// the schema generation (see [`Catalog::set_fulltext_root`]).
     pub fn update_edge_index(&mut self, pager: &mut Pager, def: &EdgeIndexDef) -> Result<()> {
         let (entry_kind, value) = encode_edge_index(def);
-        self.insert_entry(pager, entry_kind, def.id, &value)
+        self.insert_entry(pager, entry_kind, def.id, &value)?;
+        pager.update_header(|header| header.schema_generation += 1);
+        Ok(())
     }
 
     fn next_object_id(&mut self) -> u32 {

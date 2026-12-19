@@ -24,6 +24,7 @@ pub mod matrix;
 pub mod pager;
 pub mod planner;
 pub mod record;
+mod spill;
 pub mod temporal;
 pub mod vdbe;
 pub mod vfs;

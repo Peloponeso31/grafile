@@ -11,17 +11,16 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::mem::size_of;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use super::{Reg, compare_distinct_keys, compare_keys};
 use crate::error::{Error, Result};
 use crate::record::{Value, decode_value, decode_varint, encode_value, encode_varint};
-use crate::vfs::{File, OpenMode, Vfs};
-
-/// Bytes written or read per spill-file I/O call.
-const BLOCK: usize = 64 << 10;
+#[cfg(test)]
+use crate::spill::BLOCK;
+use crate::spill::{SpillReader, SpillWriter};
+use crate::vfs::Vfs;
 
 /// Spill-only tags, above every record tag, for values the record format
 /// refuses to store and for the two entity registers.
@@ -33,9 +32,6 @@ mod tag {
     pub const NODE: u8 = 0xF4;
     pub const EDGE: u8 = 0xF5;
 }
-
-/// Distinguishes spill files of concurrent sorts in one process.
-static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 thread_local! {
@@ -57,7 +53,7 @@ pub(super) struct Sorter {
     dedup: bool,
     rows: Vec<Vec<Reg>>,
     buffered: usize,
-    runs: Vec<RunFile>,
+    runs: Vec<SpillReader>,
 }
 
 /// A finished sort: still in memory, or merged from spilled runs.
@@ -97,7 +93,7 @@ impl Sorter {
     #[inline(never)]
     fn spill(&mut self, prefix: usize, ascending: &[bool]) -> Result<()> {
         sort_run(&mut self.rows, prefix, ascending, self.dedup);
-        let run = RunFile::write(&self.target, &self.rows)?;
+        let run = write_run(&self.target, &self.rows)?;
         self.runs.push(run);
         self.rows.clear();
         self.buffered = 0;
@@ -301,139 +297,39 @@ fn decode_count(input: &[u8], pos: &mut usize) -> Result<usize> {
         .ok_or_else(|| Error::corrupt("sort spill count exceeds its row"))
 }
 
-/// One spilled run on disk; the file is removed when this is dropped,
-/// whether the sort finished, failed or was abandoned.
-struct RunFile {
-    vfs: Arc<dyn Vfs>,
-    path: PathBuf,
-    /// `Option` so `Drop` can close the handle before removing the file
-    /// (Windows refuses to delete an open file).
-    file: Option<Box<dyn File>>,
-    len: u64,
+/// Write `rows` to a spill file, one record per row: its width, then its
+/// registers.
+fn write_run(target: &SpillTarget, rows: &[Vec<Reg>]) -> Result<SpillReader> {
+    let mut writer = SpillWriter::create(&target.vfs, &target.database)?;
+    let mut row_bytes = Vec::new();
+    for row in rows {
+        row_bytes.clear();
+        encode_varint(&mut row_bytes, row.len() as u64);
+        for reg in row {
+            encode_reg(&mut row_bytes, reg);
+        }
+        writer.push(&[&row_bytes])?;
+    }
+    writer.finish()
 }
 
-impl RunFile {
-    /// Write `rows` as length-prefixed encoded rows in `BLOCK`-sized writes.
-    fn write(target: &SpillTarget, rows: &[Vec<Reg>]) -> Result<Self> {
-        let path = spill_path(&target.database);
-        let file = target.vfs.open(&path, OpenMode::Create)?;
-        let mut run = Self {
-            vfs: Arc::clone(&target.vfs),
-            path,
-            file: Some(file),
-            len: 0,
-        };
-        let file = run.file.as_deref().expect("a run being written is open");
-        // A crashed process may have left a longer file under a reused pid.
-        file.set_len(0)?;
-        let mut block = Vec::with_capacity(BLOCK * 2);
-        let mut row_bytes = Vec::new();
-        for row in rows {
-            row_bytes.clear();
-            for reg in row {
-                encode_reg(&mut row_bytes, reg);
-            }
-            encode_varint(&mut block, row.len() as u64);
-            encode_varint(&mut block, row_bytes.len() as u64);
-            block.extend_from_slice(&row_bytes);
-            if block.len() >= BLOCK {
-                file.write_at(&block, run.len)?;
-                run.len += block.len() as u64;
-                block.clear();
-            }
-        }
-        if !block.is_empty() {
-            file.write_at(&block, run.len)?;
-            run.len += block.len() as u64;
-        }
-        Ok(run)
+/// The next row of a run written by [`write_run`].
+fn next_run_row(run: &mut SpillReader) -> Result<Option<Vec<Reg>>> {
+    let Some(bytes) = run.next_record()? else {
+        return Ok(None);
+    };
+    let mut cursor = 0usize;
+    let columns = decode_varint(bytes, &mut cursor)?;
+    // Every register takes at least a byte, which bounds what corrupt data
+    // can make this allocate.
+    let mut row = Vec::with_capacity(usize::try_from(columns).map_or(0, |n| n.min(bytes.len())));
+    while cursor < bytes.len() {
+        row.push(decode_reg(bytes, &mut cursor)?);
     }
-}
-
-impl Drop for RunFile {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        // Nothing can report an error from `drop`; a leftover file only
-        // wastes space and is truncated if its name is ever reused.
-        let _ = self.vfs.remove(&self.path);
+    if row.len() as u64 != columns {
+        return Err(Error::corrupt("sort spill row has the wrong width"));
     }
-}
-
-/// `<database>-sort-<pid>-<n>`, next to the database like its journal.
-fn spill_path(database: &Path) -> PathBuf {
-    let mut name = database.as_os_str().to_owned();
-    name.push(format!(
-        "-sort-{}-{}",
-        std::process::id(),
-        NEXT_RUN.fetch_add(1, AtomicOrdering::Relaxed)
-    ));
-    PathBuf::from(name)
-}
-
-/// Sequential reader over one run, buffering a block at a time.
-struct RunReader {
-    run: RunFile,
-    buffer: Vec<u8>,
-    pos: usize,
-    offset: u64,
-}
-
-impl RunReader {
-    fn new(run: RunFile) -> Self {
-        Self {
-            run,
-            buffer: Vec::new(),
-            pos: 0,
-            offset: 0,
-        }
-    }
-
-    /// Make at least `want` unread bytes available, or every remaining byte
-    /// when the file ends first.
-    fn fill(&mut self, want: usize) -> Result<()> {
-        let available = self.buffer.len() - self.pos;
-        let remaining = self.run.len - self.offset;
-        if available >= want || remaining == 0 {
-            return Ok(());
-        }
-        self.buffer.drain(..self.pos);
-        self.pos = 0;
-        let read = (want - available).max(BLOCK) as u64;
-        let read = usize::try_from(read.min(remaining)).expect("block fits in memory");
-        let start = self.buffer.len();
-        self.buffer.resize(start + read, 0);
-        let file = self.run.file.as_deref().expect("a run being read is open");
-        file.read_at(&mut self.buffer[start..], self.offset)?;
-        self.offset += read as u64;
-        Ok(())
-    }
-
-    fn next_row(&mut self) -> Result<Option<Vec<Reg>>> {
-        // Two varints of at most ten bytes each.
-        self.fill(20)?;
-        if self.pos == self.buffer.len() {
-            return Ok(None);
-        }
-        let columns = decode_varint(&self.buffer, &mut self.pos)?;
-        let len = decode_varint(&self.buffer, &mut self.pos)?;
-        let len = usize::try_from(len).map_err(|_| Error::corrupt("sort spill row too long"))?;
-        self.fill(len)?;
-        let end = self.pos + len;
-        let bytes = self
-            .buffer
-            .get(self.pos..end)
-            .ok_or_else(|| Error::corrupt("truncated sort spill row"))?;
-        let mut row = Vec::with_capacity(columns as usize);
-        let mut cursor = 0usize;
-        while cursor < bytes.len() {
-            row.push(decode_reg(bytes, &mut cursor)?);
-        }
-        if row.len() as u64 != columns {
-            return Err(Error::corrupt("sort spill row has the wrong width"));
-        }
-        self.pos = end;
-        Ok(Some(row))
-    }
+    Ok(Some(row))
 }
 
 /// A row waiting in the merge heap with the run it came from.
@@ -481,7 +377,7 @@ impl Ord for Head {
 /// A k-way merge over spilled runs plus the final in-memory run, which is
 /// the newest and so ranks last on ties.
 pub(super) struct Merge {
-    readers: Vec<RunReader>,
+    readers: Vec<SpillReader>,
     memory: std::vec::IntoIter<Vec<Reg>>,
     heap: BinaryHeap<Head>,
     prefix: usize,
@@ -493,7 +389,7 @@ pub(super) struct Merge {
 impl Merge {
     fn new(sorter: Sorter, prefix: usize, ascending: &[bool]) -> Result<Self> {
         let mut merge = Self {
-            readers: sorter.runs.into_iter().map(RunReader::new).collect(),
+            readers: sorter.runs,
             memory: sorter.rows.into_iter(),
             heap: BinaryHeap::new(),
             prefix,
@@ -510,7 +406,7 @@ impl Merge {
     /// Push the next row of `source` (the in-memory run is the last index).
     fn refill(&mut self, source: usize) -> Result<()> {
         let row = match self.readers.get_mut(source) {
-            Some(reader) => reader.next_row()?,
+            Some(reader) => next_run_row(reader)?,
             None => self.memory.next(),
         };
         if let Some(row) = row {

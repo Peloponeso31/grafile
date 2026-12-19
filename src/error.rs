@@ -20,6 +20,8 @@ pub enum ErrorCode {
     NotADb,
     /// An operating-system level failure.
     Io,
+    /// The disk or the file's size limit is full.
+    Full,
     /// The database is locked by another writer.
     Busy,
     /// A lock request conflicts with locks held elsewhere.
@@ -52,6 +54,7 @@ impl ErrorCode {
             Self::Corrupt => "corrupt",
             Self::NotADb => "notadb",
             Self::Io => "io",
+            Self::Full => "full",
             Self::Busy => "busy",
             Self::Locked => "locked",
             Self::ReadOnly => "readonly",
@@ -156,6 +159,9 @@ impl From<std::io::Error> for Error {
             std::io::ErrorKind::NotFound => ErrorCode::NotFound,
             std::io::ErrorKind::PermissionDenied => ErrorCode::ReadOnly,
             std::io::ErrorKind::UnexpectedEof => ErrorCode::Corrupt,
+            std::io::ErrorKind::StorageFull
+            | std::io::ErrorKind::QuotaExceeded
+            | std::io::ErrorKind::FileTooLarge => ErrorCode::Full,
             _ => ErrorCode::Io,
         };
         // The message names the failure class only: the OS detail lives in

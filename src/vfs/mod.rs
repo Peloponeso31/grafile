@@ -107,6 +107,24 @@ pub trait Vfs: Send + Sync {
     /// Rename `from` to `to`, replacing `to` if it exists.
     fn rename(&self, from: &Path, to: &Path) -> Result<()>;
 
+    /// Flush the directory holding `path`, so that creating, removing or
+    /// renaming entries in it survives power loss. A file's own sync does
+    /// not cover its directory entry under POSIX, and some filesystems used
+    /// on flash media (FAT, exFAT) really do lose it. Does nothing by
+    /// default.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - A file whose directory should be flushed
+    ///
+    /// # Errors
+    ///
+    /// Implementations may report I/O errors; [`StdVfs`] treats the flush as
+    /// best effort, as SQLite does.
+    fn sync_dir(&self, _path: &Path) -> Result<()> {
+        Ok(())
+    }
+
     /// A form of `path` that names the same file for as long as a database
     /// stays open, resolved once when it opens (SQLite's `xFullPathname`).
     /// The pager reaches its rollback journal through it in every write

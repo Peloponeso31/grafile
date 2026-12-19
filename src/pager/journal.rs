@@ -156,8 +156,32 @@ pub fn recover(db: &dyn File, journal: &dyn File) -> Result<RecoveryOutcome> {
         pages.push(page_no);
         offset += record_size;
     }
+    truncate_to_header(db, page_size)?;
     db.sync_all()?;
     Ok(RecoveryOutcome::RolledBack { pages })
+}
+
+/// Cut `db` back to the page count its restored header records. Pages the
+/// rolled-back transaction appended are unreachable once page 1 is
+/// restored, and would otherwise keep their space for good. A page 1 that
+/// fails its checksum is left for the caller to report, untouched.
+fn truncate_to_header(db: &dyn File, page_size: usize) -> Result<()> {
+    let mut page_one = vec![0u8; page_size];
+    if db.size()? < page_size as u64 {
+        return Ok(());
+    }
+    db.read_at(&mut page_one, 0)?;
+    if super::header::verify_page_checksum(&page_one, 1).is_err() {
+        return Ok(());
+    }
+    let Ok(header) = super::header::DatabaseHeader::parse(&page_one) else {
+        return Ok(());
+    };
+    let expected = header.page_count.saturating_mul(page_size as u64);
+    if header.page_size as usize == page_size && db.size()? > expected {
+        db.set_len(expected)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

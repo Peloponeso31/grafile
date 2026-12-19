@@ -7,9 +7,11 @@
 //! wraps a closure in begin/commit with automatic rollback on error.
 
 mod backup;
+mod entry_sort;
 mod integrity;
 #[cfg(test)]
 mod model_tests;
+mod vacuum;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -39,6 +41,7 @@ use crate::record::{
     encode_index_key_with, float_to_decimal,
 };
 use crate::vfs::{OpenMode, Vfs};
+use entry_sort::{EntrySorter, IndexKeys};
 
 pub use integrity::{Finding, FindingKind, IntegrityReport, IntegrityStats, RebuildSummary};
 
@@ -96,8 +99,10 @@ impl SchemaFingerprint {
     }
 }
 
-/// Default sort budget: 256 MiB of buffered rows before spilling.
-pub const DEFAULT_SORT_MEMORY: usize = 256 << 20;
+/// Default sort budget: 16 MiB of buffered rows before spilling. Sized for
+/// boards with 512 MB of RAM; merging spilled runs costs little next to
+/// sorting them.
+pub const DEFAULT_SORT_MEMORY: usize = 16 << 20;
 
 /// One variable-length expansion: the relationships in traversal order and
 /// the nodes they connect (one more node than edges).
@@ -303,6 +308,26 @@ impl Database {
     /// a sorted run to a spill file next to the database.
     pub fn sort_memory(&self) -> usize {
         self.sort_memory
+    }
+
+    /// Pages of memory for the page cache (default
+    /// [`crate::pager::DEFAULT_CACHE_PAGES`]).
+    pub fn cache_size(&self) -> usize {
+        self.pager.cache_capacity()
+    }
+
+    /// Bound the memory pages take: `pages` cached pages, and as many
+    /// changed pages per write transaction before they are written to the
+    /// database file early. A transaction of any size then needs about
+    /// `2 * pages * page_size` bytes of page memory at most.
+    ///
+    /// # Arguments
+    ///
+    /// * `pages` - Pages to keep in memory; values below 8 count as 8
+    pub fn set_cache_size(&mut self, pages: usize) {
+        let pages = pages.max(8);
+        self.pager.set_cache_capacity(pages);
+        self.pager.set_spill_threshold(pages);
     }
 
     /// Set the sort budget (see [`Database::sort_memory`]).
@@ -1815,13 +1840,11 @@ impl Database {
             .cloned()
     }
 
-    /// Index every node carrying a new fulltext index's label.
-    /// Fill an empty fulltext index from every node with its label: records
-    /// are read serially (every page read goes through the pager), then
-    /// analyzed and sorted on every core and bulk-built bottom-up.
+    /// Fill an empty fulltext index from every node with its label. Records
+    /// are read serially (every page read goes through the pager) in
+    /// batches whose texts are analyzed on every core; the postings are
+    /// sorted within the sort budget and bulk-built bottom-up.
     fn backfill_fulltext_index(&mut self, index_id: u32) -> Result<()> {
-        use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-
         let Some(def) = self
             .schema()
             .fulltext_indexes
@@ -1838,36 +1861,43 @@ impl Database {
                 .expect("valid fulltext backfill template"),
         );
         progress.set_message(format!("reading nodes for fulltext index `{}`", def.name));
-        let mut records = Vec::with_capacity(node_ids.len());
+        // A term's posting, with its span, takes about six times the bytes
+        // of its text, and gathering it in parallel copies it once more: a
+        // batch of texts this size stays well inside the sort budget.
+        let batch_budget = self.sort_memory / 32;
+        let mut postings = EntrySorter::new(
+            Arc::clone(self.vfs()),
+            self.path().to_path_buf(),
+            self.sort_memory,
+        );
+        let mut batch: Vec<(u64, Vec<Arc<str>>)> = Vec::new();
+        let mut batch_bytes = 0;
         for node_id in node_ids {
             if let Some(record) = self.get_node(node_id)? {
-                records.push((node_id, record));
+                // Keep only the indexed texts (`Arc` clones share them).
+                let texts: Vec<Arc<str>> = def
+                    .key_ids
+                    .iter()
+                    .filter_map(|key_id| match record.get(*key_id) {
+                        Some(Value::Text(text)) => Some(Arc::clone(text)),
+                        _ => None,
+                    })
+                    .collect();
+                batch_bytes += texts.iter().map(|text| text.len()).sum::<usize>();
+                batch.push((node_id, texts));
+            }
+            if batch_bytes >= batch_budget {
+                postings.extend(analyze_batch(&batch))?;
+                batch.clear();
+                batch_bytes = 0;
             }
             progress.inc(1);
         }
+        postings.extend(analyze_batch(&batch))?;
         progress.finish_and_clear();
-        // `fold` builds one buffer per rayon task and `reduce` concatenates
-        // them, so analysis runs on every core without shared state.
-        let mut postings = records
-            .par_iter()
-            .fold(IndexKeys::default, |mut postings, (node_id, record)| {
-                let texts = def
-                    .key_ids
-                    .iter()
-                    .filter_map(|key_id| record.get(*key_id).and_then(Value::as_text));
-                for (term, positions) in document_terms(texts) {
-                    postings.push_entry(
-                        &term_prefix(&term),
-                        *node_id,
-                        &encode_positions(&positions),
-                    );
-                }
-                postings
-            })
-            .reduce(IndexKeys::default, IndexKeys::append);
-        postings.sort();
-        Btree::from_root(def.root, TreeKind::Index)
-            .build_sorted(&mut self.pager, postings.entries())
+        postings
+            .finish()?
+            .build(Btree::from_root(def.root, TreeKind::Index), &mut self.pager)
     }
 
     /// Search a fulltext index.
@@ -1975,8 +2005,9 @@ impl Database {
         Ok(())
     }
 
-    /// Index every node matching a node index's label: collect the keys,
-    /// sort them in parallel and bulk-build the (empty) index tree.
+    /// Index every node matching a node index's label: gather the keys,
+    /// sort them within the sort budget and bulk-build the (empty) index
+    /// tree.
     fn backfill_node_index(&mut self, index_id: u32) -> Result<()> {
         let Some(def) = self
             .schema()
@@ -1987,8 +2018,7 @@ impl Database {
         else {
             return Ok(());
         };
-        let mut keys = IndexKeys::default();
-        let mut seen = UniqueValues::new(def.unique());
+        let mut backfill = IndexBackfill::new(self, def.unique());
         let mut cursor = self.nodes.cursor();
         let mut ok = cursor.first(&mut self.pager)?;
         while ok {
@@ -1997,18 +2027,17 @@ impl Database {
             if (def.label_id == 0 || record.labels.contains(&def.label_id))
                 && let Some(prefix) = node_index_prefix(&record, &def)
             {
-                if !seen.insert(def.key_ids.iter().filter_map(|key| record.get(*key))) {
-                    return Err(Error::constraint(format!(
-                        "unique index {} violated by node {node_id}",
-                        def.id
-                    )));
-                }
-                keys.push(&prefix, node_id);
+                let values = def.key_ids.iter().filter_map(|key| record.get(*key));
+                backfill.push(&prefix, values, node_id)?;
             }
             ok = cursor.next(&mut self.pager)?;
         }
-        keys.sort();
-        Btree::from_root(def.root, TreeKind::Index).build_sorted(&mut self.pager, keys.entries())
+        backfill.finish(&mut self.pager, def.root, |node_id| {
+            Error::constraint(format!(
+                "unique index {} violated by node {node_id}",
+                def.id
+            ))
+        })
     }
 
     /// Index every edge matching an edge index's type (see
@@ -2023,8 +2052,7 @@ impl Database {
         else {
             return Ok(());
         };
-        let mut keys = IndexKeys::default();
-        let mut seen = UniqueValues::new(def.unique());
+        let mut backfill = IndexBackfill::new(self, def.unique());
         let mut cursor = self.edges.cursor();
         let mut ok = cursor.first(&mut self.pager)?;
         while ok {
@@ -2033,18 +2061,17 @@ impl Database {
             if (def.type_id == 0 || record.edge_type == def.type_id)
                 && let Some(prefix) = edge_index_prefix(&record, &def)
             {
-                if !seen.insert(def.key_ids.iter().filter_map(|key| record.get(*key))) {
-                    return Err(Error::constraint(format!(
-                        "unique index {} violated by edge {edge_id}",
-                        def.id
-                    )));
-                }
-                keys.push(&prefix, edge_id);
+                let values = def.key_ids.iter().filter_map(|key| record.get(*key));
+                backfill.push(&prefix, values, edge_id)?;
             }
             ok = cursor.next(&mut self.pager)?;
         }
-        keys.sort();
-        Btree::from_root(def.root, TreeKind::Index).build_sorted(&mut self.pager, keys.entries())
+        backfill.finish(&mut self.pager, def.root, |edge_id| {
+            Error::constraint(format!(
+                "unique index {} violated by edge {edge_id}",
+                def.id
+            ))
+        })
     }
 
     /// All node ids in ascending order.
@@ -2939,39 +2966,102 @@ fn canonical_number(value: &Value) -> Option<Value> {
     }
 }
 
-/// Value tuples seen while backfilling a unique index, compared under Cypher
-/// equality by encoding each number, inside lists too, as its
-/// [`canonical_number`].
-struct UniqueValues {
-    seen: Option<HashSet<Vec<u8>>>,
+/// Entries gathered to fill an empty property index and, for a unique
+/// index, each entity's values encoded so that values equal under Cypher
+/// equality encode equally (every number, inside lists too, as its
+/// [`canonical_number`]): duplicates then sort next to each other.
+struct IndexBackfill {
+    entries: EntrySorter,
+    values: Option<EntrySorter>,
+    canonical: Vec<u8>,
 }
 
-impl UniqueValues {
-    /// A tracker that checks values only when `unique` is set.
-    fn new(unique: bool) -> Self {
+impl IndexBackfill {
+    fn new(db: &Database, unique: bool) -> Self {
+        // A unique index sorts twice, within the one budget.
+        let budget = if unique {
+            db.sort_memory / 2
+        } else {
+            db.sort_memory
+        };
+        let sorter = || EntrySorter::new(Arc::clone(db.vfs()), db.path().to_path_buf(), budget);
         Self {
-            seen: unique.then(HashSet::new),
+            entries: sorter(),
+            values: unique.then(sorter),
+            canonical: Vec::new(),
         }
     }
 
-    /// Record `values`; `false` when an equal tuple was already recorded.
-    fn insert<'v>(&mut self, values: impl Iterator<Item = &'v Value>) -> bool {
-        let Some(seen) = &mut self.seen else {
-            return true;
+    /// Add the entry `prefix` of the entity `id` holding `values`.
+    fn push<'v>(
+        &mut self,
+        prefix: &[u8],
+        values: impl Iterator<Item = &'v Value>,
+        id: u64,
+    ) -> Result<()> {
+        let id = id.to_be_bytes();
+        self.entries.push(&[prefix, &id], &[])?;
+        let Some(sorter) = &mut self.values else {
+            return Ok(());
         };
-        let mut canonical = Vec::new();
-        for value in values {
-            encode_index_key_with(
-                &mut canonical,
-                value,
-                &mut |out: &mut Vec<u8>, number: &Value| match canonical_number(number) {
-                    Some(number) => encode_index_key(out, &number),
-                    None => encode_index_key(out, number),
-                },
-            );
-        }
-        seen.insert(canonical)
+        self.canonical.clear();
+        encode_canonical_values(&mut self.canonical, values);
+        sorter.push(&[&self.canonical], &id)
     }
+
+    /// Bulk-build the empty index tree at `root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `violation(id)` when two entities share values in a unique
+    /// index, `id` being the later of the first such pair in value order,
+    /// and propagates storage errors.
+    fn finish(
+        self,
+        pager: &mut Pager,
+        root: PageNo,
+        violation: impl FnOnce(u64) -> Error,
+    ) -> Result<()> {
+        if let Some(values) = self.values
+            && let Some(id) = values.finish()?.first_duplicate()?
+        {
+            return Err(violation(id));
+        }
+        self.entries
+            .finish()?
+            .build(Btree::from_root(root, TreeKind::Index), pager)
+    }
+}
+
+/// Append `values` to `out` so that values equal under Cypher equality
+/// encode to equal bytes.
+fn encode_canonical_values<'v>(out: &mut Vec<u8>, values: impl Iterator<Item = &'v Value>) {
+    for value in values {
+        encode_index_key_with(out, value, &mut |out: &mut Vec<u8>, number: &Value| {
+            match canonical_number(number) {
+                Some(number) => encode_index_key(out, &number),
+                None => encode_index_key(out, number),
+            }
+        });
+    }
+}
+
+/// The postings of `(node id, indexed texts)` pairs, analyzed on every core:
+/// `fold` builds one buffer per rayon task and `reduce` concatenates them,
+/// so no state is shared.
+fn analyze_batch(batch: &[(u64, Vec<Arc<str>>)]) -> IndexKeys {
+    use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+
+    batch
+        .par_iter()
+        .fold(IndexKeys::default, |mut postings, (node_id, texts)| {
+            let id = node_id.to_be_bytes();
+            for (term, positions) in document_terms(texts.iter().map(|text| &**text)) {
+                postings.push(&[&term_prefix(&term), &id], &encode_positions(&positions));
+            }
+            postings
+        })
+        .reduce(IndexKeys::default, IndexKeys::append)
 }
 
 /// The id in an 8-byte big-endian record table key.
@@ -3033,76 +3123,6 @@ impl PropertyStats {
                 mandatory: count == self.entities,
             })
             .collect()
-    }
-}
-
-/// Index entries gathered for a bulk build: one flat byte buffer plus the
-/// spans of each entry, so millions of entries cost two allocations rather
-/// than one each. Every key is a value prefix followed by an 8-byte entity
-/// id; property index entries carry an empty value, fulltext postings their
-/// encoded positions.
-#[derive(Debug, Default)]
-struct IndexKeys {
-    bytes: Vec<u8>,
-    spans: Vec<EntrySpan>,
-}
-
-/// Where one entry lives in [`IndexKeys::bytes`]: the key, then its value
-/// up to `value_end`.
-#[derive(Debug, Clone)]
-struct EntrySpan {
-    key: std::ops::Range<usize>,
-    value_end: usize,
-}
-
-impl IndexKeys {
-    fn push(&mut self, prefix: &[u8], id: u64) {
-        self.push_entry(prefix, id, &[]);
-    }
-
-    fn push_entry(&mut self, prefix: &[u8], id: u64, value: &[u8]) {
-        let start = self.bytes.len();
-        self.bytes.extend_from_slice(prefix);
-        self.bytes.extend_from_slice(&id.to_be_bytes());
-        let key_end = self.bytes.len();
-        self.bytes.extend_from_slice(value);
-        self.spans.push(EntrySpan {
-            key: start..key_end,
-            value_end: self.bytes.len(),
-        });
-    }
-
-    /// Move every entry of `other` to the end of `self` (the reduce step of
-    /// a parallel gather).
-    fn append(mut self, other: Self) -> Self {
-        let offset = self.bytes.len();
-        self.bytes.extend_from_slice(&other.bytes);
-        self.spans
-            .extend(other.spans.into_iter().map(|span| EntrySpan {
-                key: span.key.start + offset..span.key.end + offset,
-                value_end: span.value_end + offset,
-            }));
-        self
-    }
-
-    fn key(&self, span: &EntrySpan) -> &[u8] {
-        &self.bytes[span.key.clone()]
-    }
-
-    /// Order the entries by key, sorting on every core (keys are unique
-    /// because they end in the entity id, so an unstable sort is
-    /// deterministic).
-    fn sort(&mut self) {
-        use rayon::slice::ParallelSliceMut;
-        let bytes = &self.bytes;
-        self.spans
-            .par_sort_unstable_by(|a, b| bytes[a.key.clone()].cmp(&bytes[b.key.clone()]));
-    }
-
-    fn entries(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        self.spans
-            .iter()
-            .map(|span| (self.key(span), &self.bytes[span.key.end..span.value_end]))
     }
 }
 
@@ -3199,20 +3219,24 @@ mod tests {
 
     #[test]
     fn unique_values_unify_numbers_inside_lists() {
-        let mut seen = UniqueValues::new(true);
         let list = |items: Vec<Value>| Value::List(Arc::from(items));
-        assert!(seen.insert([list(vec![Value::Int(1), Value::Float(0.5)])].iter()));
-        assert!(
-            !seen.insert(
-                [list(vec![
-                    Value::Decimal(Decimal::new(10, 1)),
-                    Value::Decimal(Decimal::new(5, 1))
-                ])]
-                .iter()
-            )
+        let canonical = |value: Value| {
+            let mut out = Vec::new();
+            encode_canonical_values(&mut out, [value].iter());
+            out
+        };
+        let first = canonical(list(vec![Value::Int(1), Value::Float(0.5)]));
+        assert_eq!(
+            canonical(list(vec![
+                Value::Decimal(Decimal::new(10, 1)),
+                Value::Decimal(Decimal::new(5, 1))
+            ])),
+            first
         );
-        assert!(seen.insert([list(vec![Value::Int(1), Value::Float(0.25)])].iter()));
-        assert!(UniqueValues::new(false).insert([Value::Int(1)].iter()));
+        assert_ne!(
+            canonical(list(vec![Value::Int(1), Value::Float(0.25)])),
+            first
+        );
     }
 
     fn temp_db() -> Database {

@@ -10,6 +10,19 @@
 //! }
 //! # Ok::<(), grafile::Error>(())
 //! ```
+//!
+//! [`Connection::stream`] produces rows one at a time instead, so a large
+//! read never holds its whole result in memory:
+//!
+//! ```no_run
+//! use grafile::api::{Connection, Params};
+//!
+//! let mut conn = Connection::open("graph.grafile")?;
+//! for row in conn.stream("MATCH (n:Person) RETURN n.name", &Params::new())? {
+//!     println!("{:?}", row?);
+//! }
+//! # Ok::<(), grafile::Error>(())
+//! ```
 
 use std::collections::HashMap;
 use std::fmt;
@@ -24,7 +37,7 @@ use crate::error::{Error, Result};
 use crate::pager::DEFAULT_PAGE_SIZE;
 use crate::planner;
 use crate::record::Value;
-use crate::vdbe;
+use crate::vdbe::{self, Execution};
 use crate::vfs::{OpenMode, StdVfs, Vfs};
 
 /// Named query parameters.
@@ -176,10 +189,108 @@ impl Rows {
     }
 }
 
+/// Identifies a query opened with [`Connection::open_stream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamId(u64);
+
+/// A read-only query producing its rows on demand.
+struct LiveQuery {
+    id: StreamId,
+    execution: Box<Execution>,
+    /// Whether the query took the shared lock and must release it.
+    read_lock: bool,
+}
+
+/// A query whose remaining rows are all in memory: a write (which runs to
+/// completion before its first row), or a live query finished early.
+struct BufferedQuery {
+    columns: Vec<String>,
+    rows: std::vec::IntoIter<Vec<Value>>,
+    /// The error the query failed with, reported after its last row.
+    error: Option<Error>,
+}
+
+/// Queries opened with [`Connection::open_stream`] and not yet closed.
+#[derive(Default)]
+struct Streams {
+    next_id: u64,
+    /// At most one query runs on demand: it alone may hold the shared lock.
+    live: Option<LiveQuery>,
+    buffered: HashMap<StreamId, BufferedQuery>,
+}
+
+/// A query that [`Connection::start`] prepared.
+enum Started {
+    /// Finished: a write, DDL or `EXPLAIN`.
+    Done(Rows),
+    /// A read-only query, not yet run.
+    Live {
+        execution: Box<Execution>,
+        read_lock: bool,
+    },
+}
+
+/// Rows of a query produced one at a time; see [`Connection::stream`].
+///
+/// The stream borrows its connection, so no other statement can run until
+/// it is dropped. A read-only query holds the shared lock while the stream
+/// is open (writers on other connections wait, up to their busy timeout);
+/// dropping the stream releases it.
+pub struct RowStream<'conn> {
+    conn: &'conn mut Connection,
+    id: StreamId,
+    done: bool,
+}
+
+impl RowStream<'_> {
+    /// Output column names.
+    pub fn columns(&self) -> &[String] {
+        self.conn.stream_columns(self.id).unwrap_or_default()
+    }
+
+    /// The underlying engine, for reading the entities a row refers to.
+    /// See [`Connection::database_mut`] for what it may be used for while
+    /// the stream is open.
+    pub fn database_mut(&mut self) -> &mut Database {
+        self.conn.database_mut()
+    }
+}
+
+impl Iterator for RowStream<'_> {
+    type Item = Result<Vec<Value>>;
+
+    /// The next row; an error ends the stream.
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.conn.next_stream_row(self.id) {
+            Ok(Some(row)) => Some(Ok(row)),
+            Ok(None) => {
+                self.done = true;
+                None
+            }
+            Err(error) => {
+                self.done = true;
+                Some(Err(error))
+            }
+        }
+    }
+}
+
+impl std::iter::FusedIterator for RowStream<'_> {}
+
+impl Drop for RowStream<'_> {
+    fn drop(&mut self) {
+        self.conn.close_stream(self.id);
+    }
+}
+
 /// An embedded database connection.
 pub struct Connection {
     db: Database,
     auto_commit: bool,
+    streams: Streams,
 }
 
 impl Connection {
@@ -194,6 +305,7 @@ impl Connection {
         Ok(Self {
             db,
             auto_commit: true,
+            streams: Streams::default(),
         })
     }
 
@@ -253,11 +365,13 @@ impl Connection {
         Ok(Self {
             db,
             auto_commit: true,
+            streams: Streams::default(),
         })
     }
 
     /// Begin an explicit transaction.
     pub fn begin(&mut self) -> Result<()> {
+        self.finish_streams();
         self.db.begin_write()
     }
 
@@ -274,11 +388,13 @@ impl Connection {
     /// one; otherwise the error that made the commit fail, after which the
     /// transaction is rolled back.
     pub fn commit(&mut self) -> Result<()> {
+        self.finish_streams();
         self.db.commit()
     }
 
     /// Roll back the active transaction.
     pub fn rollback(&mut self) -> Result<()> {
+        self.finish_streams();
         self.db.rollback()
     }
 
@@ -300,6 +416,12 @@ impl Connection {
     /// Direct access to the underlying engine, for bulk loading and
     /// introspection. Mutations must run inside [`Connection::begin`] /
     /// [`Connection::commit`].
+    ///
+    /// While a stream opened with [`Connection::open_stream`] is running,
+    /// use it only to read entities (labels, properties, endpoints): locks,
+    /// transactions, writes and integrity checks would pull the database out
+    /// from under the stream. Call [`Connection::finish_streams`] first for
+    /// anything else.
     pub fn database_mut(&mut self) -> &mut Database {
         &mut self.db
     }
@@ -309,6 +431,28 @@ impl Connection {
     /// [`crate::engine::DEFAULT_SORT_MEMORY`]).
     pub fn set_sort_memory(&mut self, bytes: usize) {
         self.db.set_sort_memory(bytes);
+    }
+
+    /// Bytes of rows a sort buffers before spilling.
+    pub fn sort_memory(&self) -> usize {
+        self.db.sort_memory()
+    }
+
+    /// Pages of memory for the page cache.
+    pub fn cache_size(&self) -> usize {
+        self.db.cache_size()
+    }
+
+    /// Bound page memory to `pages` cached pages plus as many changed pages
+    /// per write transaction (see [`Database::set_cache_size`]). Lower
+    /// values suit boards with little RAM; transactions that change more
+    /// pages write them to the file early, which costs extra syncs.
+    ///
+    /// # Arguments
+    ///
+    /// * `pages` - Pages to keep in memory; values below 8 count as 8
+    pub fn set_cache_size(&mut self, pages: usize) {
+        self.db.set_cache_size(pages);
     }
 
     /// How long lock requests wait for other connections before failing
@@ -361,7 +505,40 @@ impl Connection {
     /// # Ok::<(), grafile::Error>(())
     /// ```
     pub fn backup(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        self.finish_streams();
         self.db.backup(path.as_ref())
+    }
+
+    /// Rebuild the database into a compact file and replace this one with
+    /// it, as SQLite's `VACUUM` does, so space that deleted records left
+    /// behind returns to the filesystem. Ids do not change, and a crash at
+    /// any point leaves the old or the vacuumed contents.
+    ///
+    /// Writers on other connections wait while the copy is made; readers
+    /// only while the file is replaced. The vacuum needs free disk space of
+    /// about twice the database (a copy and a rollback journal).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Misuse` inside a transaction, `ReadOnly` on a read-only
+    /// connection, `Busy` when another connection holds the lock past the
+    /// busy timeout or commits during the copy (try again), `Full` when the
+    /// disk cannot hold the copy, `Corrupt` when the database is damaged,
+    /// and I/O errors. On any error the database keeps its contents.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use grafile::api::Connection;
+    ///
+    /// let mut conn = Connection::open("graph.db")?;
+    /// conn.execute("MATCH (n:Expired) DETACH DELETE n")?;
+    /// conn.vacuum()?;
+    /// # Ok::<(), grafile::Error>(())
+    /// ```
+    pub fn vacuum(&mut self) -> Result<()> {
+        self.finish_streams();
+        self.db.vacuum()
     }
 
     /// Run a Cypher query and return all result rows.
@@ -380,6 +557,218 @@ impl Connection {
         source: &str,
         params: &Params,
     ) -> std::result::Result<Rows, PhaseError> {
+        self.finish_streams();
+        match self.start(source, params)? {
+            Started::Done(rows) => Ok(rows),
+            Started::Live {
+                mut execution,
+                read_lock,
+            } => {
+                let (rows, result) = execution.finish(&mut self.db);
+                if read_lock {
+                    let _ = self.db.end_read();
+                }
+                result.map_err(|error| PhaseError {
+                    phase: Phase::Runtime,
+                    error,
+                })?;
+                Ok(Rows {
+                    columns: execution.into_program().columns,
+                    rows,
+                    position: 0,
+                })
+            }
+        }
+    }
+
+    /// Run a Cypher query whose rows are produced one at a time, as the
+    /// iterator asks for them, rather than all at once.
+    ///
+    /// A read-only query runs only as far as the rows read so far, so its
+    /// memory stays flat however many rows it returns. A query that writes
+    /// runs to completion (and commits, outside a transaction) before its
+    /// first row, as [`Connection::query`] does.
+    ///
+    /// # Arguments
+    ///
+    /// * `source` - Cypher text
+    /// * `params` - Values for its `$name` parameters
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Connection::query`] that arise before the
+    /// first row; errors after it end the iteration.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use grafile::api::{Connection, Params};
+    ///
+    /// let mut conn = Connection::open("graph.grafile")?;
+    /// let mut names = conn.stream("MATCH (n:Person) RETURN n.name", &Params::new())?;
+    /// let first_ten = names.by_ref().take(10).collect::<Result<Vec<_>, _>>()?;
+    /// # Ok::<(), grafile::Error>(())
+    /// ```
+    pub fn stream(&mut self, source: &str, params: &Params) -> Result<RowStream<'_>> {
+        let id = self.open_stream(source, params)?;
+        Ok(RowStream {
+            conn: self,
+            id,
+            done: false,
+        })
+    }
+
+    /// Open a query whose rows are read with [`Connection::next_stream_row`],
+    /// for callers that cannot hold the borrow of [`Connection::stream`],
+    /// such as the C API. Close it with [`Connection::close_stream`].
+    ///
+    /// Several streams may be open at once, but only one runs on demand:
+    /// any other statement on the connection first runs it to its end and
+    /// keeps the rest of its rows (and any error) in memory for its next
+    /// reads. Reading those rows needs no lock.
+    ///
+    /// # Arguments
+    ///
+    /// * `source` - Cypher text
+    /// * `params` - Values for its `$name` parameters
+    ///
+    /// # Returns
+    ///
+    /// The id of the new stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Connection::query`] that arise before the
+    /// first row.
+    pub fn open_stream(&mut self, source: &str, params: &Params) -> Result<StreamId> {
+        self.finish_streams();
+        let started = self.start(source, params).map_err(PhaseError::into_error)?;
+        let id = StreamId(self.streams.next_id);
+        self.streams.next_id += 1;
+        match started {
+            Started::Done(rows) => {
+                self.streams.buffered.insert(
+                    id,
+                    BufferedQuery {
+                        columns: rows.columns,
+                        rows: rows.rows.into_iter(),
+                        error: None,
+                    },
+                );
+            }
+            Started::Live {
+                execution,
+                read_lock,
+            } => {
+                self.streams.live = Some(LiveQuery {
+                    id,
+                    execution,
+                    read_lock,
+                });
+            }
+        }
+        Ok(id)
+    }
+
+    /// Output column names of an open stream, or `None` for an id that is
+    /// not open.
+    pub fn stream_columns(&self, id: StreamId) -> Option<&[String]> {
+        match &self.streams.live {
+            Some(live) if live.id == id => Some(&live.execution.program().columns),
+            _ => self
+                .streams
+                .buffered
+                .get(&id)
+                .map(|query| query.columns.as_slice()),
+        }
+    }
+
+    /// The next row of an open stream.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - A stream from [`Connection::open_stream`]
+    ///
+    /// # Returns
+    ///
+    /// The next row, or `None` once the stream has no more (and on every
+    /// later call).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Misuse` for an id that is not open, and otherwise the error
+    /// the query failed with, once; the stream then has no more rows.
+    pub fn next_stream_row(&mut self, id: StreamId) -> Result<Option<Vec<Value>>> {
+        if let Some(live) = self.streams.live.as_mut().filter(|live| live.id == id) {
+            let result = live.execution.next_row(&mut self.db);
+            if let Ok(Some(row)) = result {
+                return Ok(Some(row));
+            }
+            // Finished or failed: release the lock. The columns stay
+            // readable until the stream is closed.
+            self.finish_streams();
+            return result;
+        }
+        let query = self
+            .streams
+            .buffered
+            .get_mut(&id)
+            .ok_or_else(|| Error::misuse("the stream is not open"))?;
+        match (query.rows.next(), query.error.take()) {
+            (Some(row), error) => {
+                query.error = error;
+                Ok(Some(row))
+            }
+            (None, Some(error)) => Err(error),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Close a stream, releasing its lock and rows. Closing an id that is
+    /// not open does nothing.
+    pub fn close_stream(&mut self, id: StreamId) {
+        match self.streams.live.take() {
+            Some(live) if live.id == id => {
+                if live.read_lock {
+                    let _ = self.db.end_read();
+                }
+            }
+            other => {
+                self.streams.live = other;
+                self.streams.buffered.remove(&id);
+            }
+        }
+    }
+
+    /// Run the stream that is producing rows on demand, if any, to its end
+    /// and release its lock. Its remaining rows, and the error it failed
+    /// with, wait in memory for its next reads.
+    ///
+    /// Every statement, transaction and backup on this connection does this
+    /// first; call it before using [`Connection::database_mut`] for anything
+    /// but reading entities while a stream is open.
+    pub fn finish_streams(&mut self) {
+        let Some(mut live) = self.streams.live.take() else {
+            return;
+        };
+        let (rows, result) = live.execution.finish(&mut self.db);
+        if live.read_lock {
+            let _ = self.db.end_read();
+        }
+        self.streams.buffered.insert(
+            live.id,
+            BufferedQuery {
+                columns: live.execution.into_program().columns,
+                rows: rows.into_iter(),
+                error: result.err(),
+            },
+        );
+    }
+
+    /// Parse, plan and compile `source`. A query that writes, DDL and
+    /// `EXPLAIN` run to completion here; a read-only query is returned
+    /// unrun, holding the shared lock unless a write transaction is open.
+    fn start(&mut self, source: &str, params: &Params) -> std::result::Result<Started, PhaseError> {
         let compile = |error: Error| PhaseError {
             phase: Phase::Compile,
             error,
@@ -395,19 +784,19 @@ impl Connection {
         }
         let parsed = match cypher::parse_statement(source).map_err(compile)? {
             cypher::Statement::Query(parsed) => parsed,
-            cypher::Statement::Ddl(ddl) => return self.execute_ddl(&ddl),
+            cypher::Statement::Ddl(ddl) => return self.execute_ddl(&ddl).map(Started::Done),
             cypher::Statement::Explain(statement) => {
                 let plan = self
                     .explain_statement(*statement, params.values())
                     .map_err(compile)?;
-                return Ok(Rows {
+                return Ok(Started::Done(Rows {
                     columns: vec!["plan".to_owned()],
                     rows: plan
                         .lines()
                         .map(|line| vec![Value::Text(line.into())])
                         .collect(),
                     position: 0,
-                });
+                }));
             }
         };
         let plan = |db: &mut Database| {
@@ -455,25 +844,28 @@ impl Connection {
                 }
             }
         }
-        let result = vdbe::execute(&mut self.db, &program);
-        if read_lock {
-            let _ = self.db.end_read();
+        if !program.mutating {
+            let execution = Box::new(Execution::new(&mut self.db, program));
+            return Ok(Started::Live {
+                execution,
+                read_lock,
+            });
         }
-        match result {
+        match vdbe::execute(&mut self.db, &program) {
             Ok(rows) => {
                 if auto_write {
                     self.db.commit().map_err(runtime)?;
                 }
-                Ok(Rows {
+                Ok(Started::Done(Rows {
                     columns: program.columns,
                     rows,
                     position: 0,
-                })
+                }))
             }
             Err(error) => {
                 if auto_write {
                     let _ = self.db.rollback();
-                } else if program.mutating {
+                } else {
                     // Writes made before the failure stay in the open
                     // transaction; it must not commit them.
                     self.db.mark_txn_failed();
@@ -524,6 +916,7 @@ impl Connection {
     /// Return the query plan as text (like `EXPLAIN QUERY PLAN`). A
     /// leading `EXPLAIN` in `source` is accepted and changes nothing.
     pub fn explain(&mut self, source: &str) -> Result<String> {
+        self.finish_streams();
         self.explain_statement(cypher::parse_statement(source)?, &HashMap::new())
     }
 
@@ -555,6 +948,7 @@ impl Connection {
 
     /// Return the compiled VDBE program as text (like SQLite's `EXPLAIN`).
     pub fn explain_program(&mut self, source: &str) -> Result<String> {
+        self.finish_streams();
         let statement = match cypher::parse_statement(source)? {
             cypher::Statement::Explain(inner) => *inner,
             other => other,
@@ -586,6 +980,7 @@ impl Connection {
         label: Option<&str>,
         unique: bool,
     ) -> Result<u32> {
+        self.finish_streams();
         let started = self.db.in_write_txn();
         if !started {
             self.db.begin_write()?;
@@ -614,6 +1009,7 @@ impl Connection {
         edge_type: Option<&str>,
         unique: bool,
     ) -> Result<u32> {
+        self.finish_streams();
         let started = self.db.in_write_txn();
         if !started {
             self.db.begin_write()?;

@@ -1285,7 +1285,7 @@ fn verify_primary(
     Ok(stats.keys)
 }
 
-fn rebuild(db: &mut Database, progress: &ProgressBar) -> Result<RebuildSummary> {
+pub(super) fn rebuild(db: &mut Database, progress: &ProgressBar) -> Result<RebuildSummary> {
     progress.set_message("verifying primary records");
     let mut owned: HashSet<PageNo> = HashSet::from([1]);
     let catalog = Btree::from_root(db.catalog.root(), TreeKind::Table);

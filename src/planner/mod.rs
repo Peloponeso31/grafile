@@ -2073,8 +2073,6 @@ impl<'a> Planner<'a> {
     // ---- projection ----
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn plan_projection(
         &mut self,
         input: Plan,
@@ -4742,8 +4740,9 @@ fn has_aggregation_inside_comprehension(expr: &Expr) -> bool {
     }
 }
 
-/// Call `f` on every direct child expression of `expr`.
-fn for_each_child(expr: &Expr, mut f: &mut dyn FnMut(&Expr)) {
+/// Call `f` on every direct child expression of `expr`. Subquery bodies
+/// are not visited.
+pub(crate) fn for_each_child(expr: &Expr, mut f: &mut dyn FnMut(&Expr)) {
     match expr {
         Expr::ExistsSubquery(_) | Expr::CountSubquery(_) => {}
         Expr::Function { args, .. } => args.iter().for_each(&mut f),

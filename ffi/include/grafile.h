@@ -36,6 +36,7 @@ extern "C" {
 #define GRAFILE_IOERR      10  /* operating-system I/O failure */
 #define GRAFILE_CORRUPT    11  /* on-disk structure failed validation */
 #define GRAFILE_NOTFOUND   12  /* referenced entity does not exist */
+#define GRAFILE_FULL       13  /* disk or file size limit full */
 #define GRAFILE_TOOBIG     18  /* value out of range */
 #define GRAFILE_CONSTRAINT 19  /* uniqueness constraint violated */
 #define GRAFILE_MISMATCH   20  /* type mismatch */
@@ -113,6 +114,20 @@ int grafile_open_v3(const char *path, int flags, int busy_timeout_ms,
 int grafile_busy_timeout(GrafileDb *db, int ms);
 
 /*
+** Bound page memory to pages cached pages plus as many changed pages per
+** write transaction; a transaction that changes more writes them to the file
+** early. Values below 8 count as 8. The default is 2048 pages.
+*/
+int grafile_cache_size(GrafileDb *db, int pages);
+
+/*
+** Bytes of rows a sort or DISTINCT buffers before spilling sorted runs to
+** temporary files beside the database. Zero or negative spills every row.
+** The default is 16 MiB.
+*/
+int grafile_sort_memory(GrafileDb *db, long long bytes);
+
+/*
 ** Write a consistent copy of the committed database to dst_path while other
 ** connections keep working. Writers wait only while pages are copied; the
 ** copy is then checked before it reaches dst_path, so dst_path is never
@@ -124,6 +139,17 @@ int grafile_busy_timeout(GrafileDb *db, int ms);
 ** fails its integrity check or dst_path is a damaged database.
 */
 int grafile_backup(GrafileDb *db, const char *dst_path);
+
+/*
+** Rebuild the database into a compact file and replace it in place, so the
+** space freed by deletes returns to the filesystem (SQLite's VACUUM). Ids do
+** not change; a crash leaves the old or the vacuumed contents. Needs free
+** disk space of about twice the database. Fails with GRAFILE_MISUSE inside a
+** transaction, GRAFILE_READONLY on a read-only handle, GRAFILE_BUSY when
+** another connection holds the lock or commits during the copy (retry), and
+** GRAFILE_FULL when the disk cannot hold the copy.
+*/
+int grafile_vacuum(GrafileDb *db);
 
 /* Close a handle. Statements obtained from it remain usable. */
 void grafile_close(GrafileDb *db);
@@ -189,10 +215,18 @@ int grafile_prepare(GrafileDb *db, const char *cypher, GrafileStmt **out_stmt,
 /* Bind parameters from a JSON object; clears the current result. */
 int grafile_bind_params_json(GrafileStmt *stmt, const char *params_json);
 
-/* Advance the statement: GRAFILE_ROW, GRAFILE_DONE or an error code. */
+/*
+** Advance the statement: GRAFILE_ROW, GRAFILE_DONE or an error code.
+** Read-only statements produce rows as they are stepped and hold the shared
+** lock until done, reset or finalized; a statement that writes runs to
+** completion on its first step. After an error the next step starts over.
+*/
 int grafile_step(GrafileStmt *stmt);
 
-/* Reset to the start of the (already materialized) result. */
+/*
+** Release the statement's lock; the next step runs it again from the start
+** (a write statement writes again). Bound parameters are kept.
+*/
 int grafile_reset(GrafileStmt *stmt);
 
 /* Destroy a statement. */

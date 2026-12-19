@@ -171,6 +171,27 @@ impl Btree {
         pager: &mut Pager,
         entries: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
     ) -> Result<()> {
+        self.try_build_sorted(pager, entries.into_iter().map(Ok))
+    }
+
+    /// [`Btree::build_sorted`] from entries that are produced as the build
+    /// goes and may fail, such as a cursor over another tree: a tree of any
+    /// size is copied holding one entry at a time.
+    ///
+    /// # Arguments
+    ///
+    /// * `entries` - `(key, value)` pairs in strictly ascending key order;
+    ///   the first error stops the build
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error `entries` yields, and the errors of
+    /// [`Btree::build_sorted`].
+    pub fn try_build_sorted<K: AsRef<[u8]>, V: AsRef<[u8]>>(
+        &mut self,
+        pager: &mut Pager,
+        entries: impl IntoIterator<Item = Result<(K, V)>>,
+    ) -> Result<()> {
         if !pager.in_write_txn() {
             return Err(Error::misuse(
                 "Btree::build_sorted outside a write transaction",
@@ -186,15 +207,19 @@ impl Btree {
         let mut children: Vec<(PageNo, Vec<u8>)> = Vec::new();
         let mut cells: Vec<Vec<u8>> = Vec::new();
         let mut used = 0usize;
-        let mut previous: Option<&[u8]> = None;
-        for (key, value) in entries {
-            if previous.is_some_and(|previous| previous >= key) {
+        let mut previous: Option<K> = None;
+        for entry in entries {
+            let (key, value) = entry?;
+            if previous
+                .as_ref()
+                .is_some_and(|previous| previous.as_ref() >= key.as_ref())
+            {
                 return Err(Error::internal(
                     "bulk build keys are not strictly ascending",
                 ));
             }
+            let cell = build_leaf_cell(pager, self.kind, key.as_ref(), value.as_ref())?;
             previous = Some(key);
-            let cell = build_leaf_cell(pager, self.kind, key, value)?;
             if used + cell.len() + 2 > capacity {
                 let page = pager.alloc_page()?;
                 rebuild_page(pager, page, self.kind.leaf_type(), 0, &cells)?;

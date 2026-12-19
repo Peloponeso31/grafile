@@ -561,3 +561,60 @@ fn many_indexes_per_label_and_type_follow_every_kind_of_write() {
         assert_eq!(query(&mut conn, seek), query(&mut conn, scan), "{seek}");
     }
 }
+
+/// Backfills that outgrow the sort budget spill sorted runs to disk and
+/// merge them; indexes, fulltext search and uniqueness checks come out as
+/// they do in memory, down to the entity a violation names.
+#[test]
+fn backfills_past_the_sort_budget_match_in_memory_backfills() {
+    let probes = [
+        "MATCH (p:P) WHERE p.k = 42 RETURN count(p)",
+        "MATCH (p:P) WHERE p.k >= 2990 RETURN p.k, count(p) ORDER BY p.k",
+        "MATCH (p:P {id: 4321}) RETURN p.k",
+        "CALL db.index.fulltext.queryNodes('texts', 'word7') YIELD node RETURN count(node)",
+        "CALL db.index.fulltext.queryNodes('texts', '\"common text 77\"') \
+         YIELD node RETURN node.id ORDER BY node.id",
+        "SHOW CONSTRAINTS YIELD name RETURN name ORDER BY name",
+    ];
+    let mut answers = Vec::new();
+    // 16 KiB holds a few hundred entries, so every backfill below spills.
+    for sort_memory in [16 << 20, 16 << 10] {
+        let mut conn = connection();
+        conn.set_sort_memory(sort_memory);
+        conn.execute(
+            "UNWIND range(1, 8000) AS i \
+             CREATE (:P {id: i, k: i % 3000, \
+                         t: 'word' + toString(i % 50) + ' common text ' + toString(i)})",
+        )
+        .expect("nodes");
+        // The equal float lands in another run than the integer it repeats.
+        conn.execute("UNWIND range(1, 5000) AS i CREATE (:W {k: i})")
+            .expect("integers");
+        conn.execute("CREATE (:W {k: 2500.0})").expect("float");
+
+        for ddl in [
+            "CREATE INDEX pk FOR (p:P) ON (p.k)",
+            "CREATE CONSTRAINT pid FOR (p:P) REQUIRE p.id IS UNIQUE",
+            "CREATE FULLTEXT INDEX texts FOR (p:P) ON EACH [p.t]",
+        ] {
+            conn.execute(ddl).expect(ddl);
+        }
+        let violations: Vec<String> = [
+            "CREATE CONSTRAINT pk_unique FOR (p:P) REQUIRE p.k IS UNIQUE",
+            "CREATE CONSTRAINT wk FOR (w:W) REQUIRE w.k IS UNIQUE",
+        ]
+        .iter()
+        .map(|ddl| {
+            let err = conn.execute(ddl).expect_err(ddl);
+            assert_eq!(err.code(), grafile::ErrorCode::Constraint, "{ddl}");
+            err.to_string()
+        })
+        .collect();
+        let results: Vec<Vec<Vec<String>>> =
+            probes.iter().map(|probe| query(&mut conn, probe)).collect();
+        answers.push((results, violations));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0].0[0], vec![vec!["3"]]);
+    assert_eq!(answers[0].0[4], vec![vec!["77"]]);
+}

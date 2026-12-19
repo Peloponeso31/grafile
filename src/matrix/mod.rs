@@ -514,8 +514,9 @@ impl FragmentKey {
 }
 
 /// How many modified fragments may accumulate before the store flushes them
-/// to the B+tree mid-transaction.
-const DEFAULT_CACHE_CAPACITY: usize = 16_384;
+/// to the B+tree mid-transaction. Dense fragments take 8 KiB each, so this
+/// bounds the cache at 8 MiB.
+const DEFAULT_CACHE_CAPACITY: usize = 1_024;
 
 /// B+tree-backed fragment store with a write-back cache.
 ///

@@ -131,7 +131,10 @@ See `ffi/examples/example.dart` (requires `dart pub add ffi`).
 | `grafile_open_v2` | open with `GRAFILE_OPEN_*` flags |
 | `grafile_open_v3` | open with flags and a busy timeout in ms |
 | `grafile_busy_timeout` | wait up to N ms for locks before `GRAFILE_BUSY` |
+| `grafile_cache_size` | bound page memory to N cached pages plus N changed pages per transaction |
+| `grafile_sort_memory` | bytes a sort buffers before spilling to temporary files |
 | `grafile_backup` | write a checked copy of the database while others keep writing |
+| `grafile_vacuum` | compact the database in place, returning space freed by deletes |
 | `grafile_close` | close a handle (statements stay usable) |
 | `grafile_errcode` / `grafile_errmsg` | last error on a handle |
 | `grafile_exec` | run a statement, discard rows |
@@ -142,7 +145,7 @@ See `ffi/examples/example.dart` (requires `dart pub add ffi`).
 | `grafile_prepare` | compile a statement |
 | `grafile_bind_params_json` | bind `$params` from a JSON object |
 | `grafile_step` | advance: `GRAFILE_ROW` / `GRAFILE_DONE` / error |
-| `grafile_reset` / `grafile_finalize` | rewind / destroy a statement |
+| `grafile_reset` / `grafile_finalize` | run again from the start / destroy a statement |
 | `grafile_column_count` / `_name` / `_kind` | result shape |
 | `grafile_column_json` | value as JSON (nodes/edges expand to objects) |
 | `grafile_column_int64` / `_double` / `_text` | typed accessors |
@@ -152,7 +155,8 @@ See `ffi/examples/example.dart` (requires `dart pub add ffi`).
 `GRAFILE_OK` (0), `GRAFILE_ERROR` (1), `GRAFILE_INTERNAL` (2),
 `GRAFILE_BUSY` (5), `GRAFILE_LOCKED` (6), `GRAFILE_READONLY` (8),
 `GRAFILE_IOERR` (10), `GRAFILE_CORRUPT` (11), `GRAFILE_NOTFOUND` (12),
-`GRAFILE_TOOBIG` (18), `GRAFILE_CONSTRAINT` (19), `GRAFILE_MISMATCH` (20),
+`GRAFILE_FULL` (13, the disk or a file size limit is full; the last commit
+stays intact), `GRAFILE_TOOBIG` (18), `GRAFILE_CONSTRAINT` (19), `GRAFILE_MISMATCH` (20),
 `GRAFILE_MISUSE` (21), `GRAFILE_NOTADB` (26), plus `GRAFILE_ROW` (100) and
 `GRAFILE_DONE` (101). The numbering reuses SQLite's code space where the
 classes overlap.
@@ -216,9 +220,17 @@ in the query, as in `toDecimal($amount)`.
 - `grafile_prepare` defers parsing and planning to the first
   `grafile_step`, so syntax/planning errors surface from `step` (or from
   `errcode`/`errmsg` afterwards).
-- Result rows are materialized before the first `ROW`; very large results
-  use memory proportional to their size. (Streaming cursors are on the
-  roadmap.)
+- A read-only statement produces its rows as it is stepped, so its memory
+  stays flat however many rows it returns. Until it returns `GRAFILE_DONE`,
+  or is reset or finalized, it holds the shared lock and writers on other
+  connections wait. Running any other statement on the same handle first
+  runs an unfinished one to its end and keeps its remaining rows in memory,
+  so interleaved statements work at the cost of that memory.
+- A statement that writes runs to completion, committing outside a
+  transaction, on its first step; its rows are then held in memory.
+- `grafile_reset` releases the statement's lock and makes the next step
+  run it again from the start, as `sqlite3_reset` does: a reset write
+  statement writes again.
 - No callbacks, user-defined functions or virtual tables in the ABI.
 
 ## ABI stability

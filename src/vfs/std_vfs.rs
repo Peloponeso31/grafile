@@ -67,13 +67,18 @@ impl Vfs for StdVfs {
 
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
         std::fs::rename(from, to)?;
-        // A rename is durable only once its directory entry is synced. Unix
-        // allows opening a directory to fsync it; Windows does not. The sync
-        // is best effort, as in SQLite: the rename has already happened, so
-        // failing here would report an error for a completed replacement,
-        // and a directory without read permission cannot be opened at all.
+        // A rename is durable only once its directory entry is synced.
+        self.sync_dir(to)
+    }
+
+    /// Unix allows opening a directory to fsync it; Windows does not. The
+    /// sync is best effort, as in SQLite: the directory change has already
+    /// happened, so failing here would report an error for a completed
+    /// operation, and a directory without read permission cannot be opened
+    /// at all.
+    fn sync_dir(&self, path: &Path) -> Result<()> {
         #[cfg(unix)]
-        if let Some(parent) = to.parent() {
+        if let Some(parent) = path.parent() {
             let dir = if parent.as_os_str().is_empty() {
                 Path::new(".")
             } else {
@@ -84,6 +89,8 @@ impl Vfs for StdVfs {
                 let _ = dir.sync_all();
             }
         }
+        #[cfg(not(unix))]
+        let _ = path;
         Ok(())
     }
 }
@@ -139,12 +146,12 @@ fn write_all_at(file: &StdFile, buf: &[u8], offset: u64) -> std::io::Result<()> 
 
 /// Flush file data with normal `fsync` semantics.
 ///
-/// `std::fs::File::sync_data` maps to `F_FULLFSYNC` on macOS, which also
-/// flushes the drive's write cache and costs milliseconds per call. The
-/// journal is flushed with [`std::fs::File::sync_all`] (full durability);
-/// database pages and journal invalidation use this cheaper sync, matching
-/// SQLite's `SQLITE_SYNC_NORMAL` for the same steps.
-#[cfg(unix)]
+/// `std::fs::File::sync_data` maps to `F_FULLFSYNC` on Apple platforms,
+/// which also flushes the drive's write cache and costs milliseconds per
+/// call. The journal is flushed with [`std::fs::File::sync_all`] (full
+/// durability); database pages and journal invalidation use this cheaper
+/// sync, matching SQLite's `SQLITE_SYNC_NORMAL` for the same steps.
+#[cfg(target_vendor = "apple")]
 fn sync_data(file: &StdFile) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     // SAFETY: the descriptor belongs to `file` and stays open for the call.
@@ -156,7 +163,11 @@ fn sync_data(file: &StdFile) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(unix))]
+/// Elsewhere `sync_data` is `fdatasync` (Linux and other Unix) or
+/// `FlushFileBuffers` (Windows): it skips metadata that reading the data
+/// back does not need, such as timestamps, which spares SD cards and eMMC a
+/// filesystem journal commit on every database sync.
+#[cfg(not(target_vendor = "apple"))]
 fn sync_data(file: &StdFile) -> std::io::Result<()> {
     file.sync_data()
 }

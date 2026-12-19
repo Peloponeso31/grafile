@@ -248,3 +248,48 @@ fn a_failed_backup_never_leaves_a_destination_behind() {
         dst.display()
     );
 }
+
+/// Two databases built by the same statements share a schema generation,
+/// but not their index roots when one holds extra pages. A connection open
+/// on the destination must still drop its catalog when a backup of the
+/// other lands there, or its index seeks follow the destination's old roots
+/// into the new file.
+#[test]
+fn backup_over_a_database_with_the_same_schema_generation_reloads_its_catalog() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (src, dst) = (dir.path().join("src.db"), dir.path().join("dst.db"));
+    for (path, padding, offset) in [(&src, 0, 0), (&dst, 5_000, 100_000)] {
+        let mut conn = Connection::create(path).expect("create");
+        conn.execute(&format!("UNWIND range(0, {padding}) AS s CREATE (:Item)"))
+            .expect("padding");
+        conn.execute("CREATE INDEX item_seq FOR (n:Item) ON (n.seq)")
+            .expect("index");
+        conn.execute(&format!(
+            "UNWIND range(1, 20000) AS s CREATE (:Item {{seq: s + {offset}}})"
+        ))
+        .expect("items");
+    }
+    let mut source = open(&src, OpenMode::ReadWrite);
+    let mut target = open(&dst, OpenMode::ReadWrite);
+    let generation = |conn: &Connection| conn.database().header().schema_generation;
+    assert_eq!(generation(&source), generation(&target));
+    assert_ne!(
+        source.schema().node_indexes[0].root,
+        target.schema().node_indexes[0].root
+    );
+    assert_eq!(
+        query(&mut target, "MATCH (n:Item {seq: 100005}) RETURN count(n)"),
+        vec![vec!["1"]]
+    );
+
+    source.backup(&dst).expect("backup");
+
+    assert_eq!(
+        query(&mut target, "MATCH (n:Item {seq: 19999}) RETURN count(n)"),
+        vec![vec!["1"]]
+    );
+    assert_eq!(
+        query(&mut target, "MATCH (n:Item {seq: 100005}) RETURN count(n)"),
+        vec![vec!["0"]]
+    );
+}

@@ -34,6 +34,9 @@ struct Codegen {
     /// `(skip register, limit register)` set by a `LIMIT` whose input is a
     /// sort (directly or under `SKIP`), consumed by that sort.
     sort_bound: Option<(Option<u32>, u32)>,
+    /// Address of the root plan when the query returns no columns: an
+    /// updating clause there is terminal, as nothing reads its rows.
+    terminal_root: Option<usize>,
 }
 
 /// Compile a prepared query into a VDBE program.
@@ -45,6 +48,11 @@ pub fn compile(prepared: &Prepared) -> Result<Program> {
         next_reg: 0,
         next_cursor: 0,
         sort_bound: None,
+        // Only compared with other addresses, never dereferenced.
+        terminal_root: prepared
+            .columns
+            .is_empty()
+            .then_some(&prepared.plan as *const Plan as usize),
     };
     let mut ctx = Ctx {
         vars: HashMap::new(),
@@ -960,12 +968,22 @@ impl Codegen {
                 self.compile_truncated(input, ctx, out, None, Some(count_reg))
             }
             Plan::Unwind { input, expr, alias } => self.compile(input, ctx, &mut |cg, ctx| {
-                let list_reg = cg.compile_expr(expr, ctx)?;
                 let cursor = cg.alloc_cursor();
-                cg.emit(Op::UnwindInit {
-                    cursor,
-                    list: list_reg,
-                });
+                match range_call(expr) {
+                    // Generated one integer at a time: a million-row
+                    // `UNWIND range(...)` never holds a million values.
+                    Some(range_args) => {
+                        let args = range_args
+                            .iter()
+                            .map(|arg| cg.compile_expr(arg, ctx))
+                            .collect::<Result<Vec<u32>>>()?;
+                        cg.emit(Op::UnwindRange { cursor, args });
+                    }
+                    None => {
+                        let list = cg.compile_expr(expr, ctx)?;
+                        cg.emit(Op::UnwindInit { cursor, list });
+                    }
+                }
                 let alias_reg = cg.alloc_reg();
                 let loop_start = cg.ops.len() as u32;
                 let jump = cg.emit(Op::UnwindNext {
@@ -1024,7 +1042,7 @@ impl Codegen {
                     }
                     Ok(())
                 };
-                self.compile_updating(input, ctx, &mut apply, out)
+                self.compile_updating(plan, input, ctx, &mut apply, out)
             }
             Plan::Merge {
                 input,
@@ -1144,7 +1162,7 @@ impl Codegen {
                     }
                     Ok(())
                 };
-                self.compile_updating(input, ctx, &mut apply, out)
+                self.compile_updating(plan, input, ctx, &mut apply, out)
             }
             Plan::RemoveItems { input, items } => {
                 let mut apply = |cg: &mut Codegen, ctx: &mut Ctx| -> Result<()> {
@@ -1178,7 +1196,7 @@ impl Codegen {
                     }
                     Ok(())
                 };
-                self.compile_updating(input, ctx, &mut apply, out)
+                self.compile_updating(plan, input, ctx, &mut apply, out)
             }
             Plan::Delete {
                 input,
@@ -1203,7 +1221,7 @@ impl Codegen {
                     });
                     Ok(())
                 };
-                self.compile_updating(input, ctx, &mut apply, out)
+                self.compile_updating(plan, input, ctx, &mut apply, out)
             }
         }
     }
@@ -1212,13 +1230,25 @@ impl Codegen {
     /// apply `apply` to all of them, then hand the same rows to `out`. A
     /// clause observes its entire input before the next clause can see its
     /// writes.
+    ///
+    /// When `update` is the last clause of a query without results, nothing
+    /// reads its rows afterwards, so they are neither stored back nor
+    /// replayed. If its input also never reads the graph, no row could
+    /// observe another row's writes, and each row is applied as it is
+    /// produced without materializing the input at all: a bulk
+    /// `UNWIND $rows AS r CREATE ...` then runs in constant memory.
     fn compile_updating(
         &mut self,
+        update: &Plan,
         input: &Plan,
         ctx: &mut Ctx,
         apply: &mut dyn FnMut(&mut Codegen, &mut Ctx) -> Result<()>,
         out: &mut dyn FnMut(&mut Codegen, &mut Ctx) -> Result<()>,
     ) -> Result<()> {
+        let terminal = self.terminal_root == Some(update as *const Plan as usize);
+        if terminal && graph_free(input) {
+            return self.compile(input, ctx, apply);
+        }
         let frame_start = ctx.window_start;
         let cursor = self.alloc_cursor();
         self.emit(Op::CollectOpen { cursor });
@@ -1239,6 +1269,9 @@ impl Codegen {
         let mut row_ctx = produced.ok_or_else(|| Error::internal("empty updating input"))?;
         row_ctx.window_start = frame_start;
         row_ctx.window_len = collect_len;
+        if terminal {
+            return self.emit_ctx_loop(cursor, &mut row_ctx, apply);
+        }
         let mut apply_wrapper = |cg: &mut Codegen, ctx: &mut Ctx| -> Result<()> {
             apply(cg, ctx)?;
             // The apply step may bind new variables (CREATE does); store the
@@ -2160,6 +2193,65 @@ fn check_arity(name: &str, func_code: u8, count: usize) -> Result<()> {
 /// The value of a literal, or of a list or map built only from literals,
 /// exactly as `BuildList`/`BuildMap` would build it at runtime.
 #[recursive]
+/// The arguments of `expr` when it is a plain `range()` call with a valid
+/// argument count.
+fn range_call(expr: &Expr) -> Option<&[Expr]> {
+    match expr {
+        Expr::Function {
+            name,
+            distinct: false,
+            star: false,
+            args,
+        } if (2..=3).contains(&args.len()) && func::lookup(name) == Some(func::RANGE) => Some(args),
+        _ => None,
+    }
+}
+
+/// Whether `plan` computes its rows without reading the graph: it only
+/// unwinds, projects, filters and reads CSV over expressions that touch no
+/// pattern, subquery or stored entity.
+fn graph_free(plan: &Plan) -> bool {
+    match plan {
+        Plan::Empty | Plan::EmptyResult => true,
+        Plan::Unwind { input, expr, .. } => graph_free(input) && pure_expr(expr),
+        Plan::Project { input, items } => {
+            graph_free(input) && items.iter().all(|(expr, _)| pure_expr(expr))
+        }
+        Plan::Filter { input, predicate } => graph_free(input) && pure_expr(predicate),
+        Plan::LoadCsv { input, source, .. } => graph_free(input) && pure_expr(source),
+        _ => false,
+    }
+}
+
+/// Whether evaluating `expr` cannot read the graph. Without a stored entity
+/// in scope (parameters arrive substituted as literals), property access
+/// and functions only ever see plain values.
+fn pure_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Pattern(_)
+        | Expr::PatternComprehension { .. }
+        | Expr::ExistsSubquery(_)
+        | Expr::CountSubquery(_)
+        | Expr::Parameter(_) => false,
+        Expr::Literal(value) => !holds_entity(value),
+        _ => {
+            let mut pure = true;
+            crate::planner::for_each_child(expr, &mut |child| pure &= pure_expr(child));
+            pure
+        }
+    }
+}
+
+/// Whether `value` is or contains a node or relationship.
+fn holds_entity(value: &Value) -> bool {
+    match value {
+        Value::Node(_) | Value::Edge(_) => true,
+        Value::List(items) => items.iter().any(holds_entity),
+        Value::Map(entries) => entries.iter().any(|(_, value)| holds_entity(value)),
+        _ => false,
+    }
+}
+
 fn constant_value(expr: &Expr) -> Option<Value> {
     match expr {
         Expr::Literal(value) => Some(value.clone()),
@@ -2398,6 +2490,57 @@ mod tests {
         let program = compile_source(&mut db, "MATCH (n:Person) RETURN [(n)-[:K]->(m) | m] AS ms");
         assert!(has_op(&program, |op| matches!(op, Op::CollectOpen { .. })));
         assert!(has_op(&program, |op| matches!(op, Op::CollectRow { .. })));
+    }
+
+    #[test]
+    fn terminal_writes_over_graph_free_input_stream_without_collecting() {
+        let mut db = test_db();
+        for source in [
+            "UNWIND [1, 2] AS i CREATE (:A {i: i})",
+            "UNWIND range(1, 3) AS i WITH i * 2 AS j WHERE j > 2 CREATE (:A {j: j})",
+            "UNWIND [{name: 'x'}] AS row CREATE (:A {name: row.name})",
+        ] {
+            let program = compile_source(&mut db, source);
+            assert!(
+                !has_op(&program, |op| matches!(op, Op::CollectOpen { .. })),
+                "{source}"
+            );
+        }
+        let lazy = compile_source(&mut db, "UNWIND range(1, 3) AS i CREATE (:A)");
+        assert!(has_op(&lazy, |op| matches!(op, Op::UnwindRange { .. })));
+        assert!(!has_op(&lazy, |op| matches!(op, Op::UnwindInit { .. })));
+    }
+
+    #[test]
+    fn writes_that_could_observe_each_other_stay_eager() {
+        let mut db = test_db();
+        db.write(|db| db.ensure_label("A")).expect("schema");
+        let terminal_match = compile_source(&mut db, "MATCH (n:A) CREATE (:A)");
+        assert!(has_op(&terminal_match, |op| matches!(
+            op,
+            Op::CollectOpen { .. }
+        )));
+        assert!(
+            !has_op(&terminal_match, |op| matches!(op, Op::CtxStore { .. })),
+            "a terminal write does not store rows back"
+        );
+        for source in [
+            "UNWIND [1, 2] AS i CREATE (n:A) RETURN n",
+            "UNWIND [1, 2] AS i CREATE (:A) WITH i MATCH (m:A) RETURN i, count(m)",
+            "UNWIND [1, 2] AS i WITH i, exists { MATCH (:A) } AS seen CREATE (:A {seen: seen})",
+        ] {
+            let program = compile_source(&mut db, source);
+            assert!(
+                has_op(&program, |op| matches!(op, Op::CollectOpen { .. })),
+                "{source}"
+            );
+        }
+        let unwound_node = Plan::Unwind {
+            input: Box::new(Plan::Empty),
+            expr: Expr::Literal(Value::List(vec![Value::Node(1)].into())),
+            alias: "n".to_owned(),
+        };
+        assert!(!graph_free(&unwound_node), "a literal node can be read");
     }
 
     #[test]
